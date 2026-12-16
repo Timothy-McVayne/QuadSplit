@@ -64,6 +64,7 @@ git push origin v1.0.0
 - Adds about one frame of display delay. That's fine for work, not for games, so turn it off before gaming.
 - Window contents can trail the mouse pointer slightly while you drag them.
 - No HDR in split mode.
+- Admin (UAC) prompts, Ctrl+Alt+Del, and the lock and sign-in screens don't show in split mode. Windows draws them on a secure desktop that no app can capture. Turn split mode off (Ctrl+Alt+Q) before running something that asks for admin rights.
 - Animated pointers, like the busy spinner, show a single frame.
 - OLED panels: several always-visible taskbars raise burn-in risk. Consider auto-hiding some of them.
 
