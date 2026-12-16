@@ -700,7 +700,7 @@ static void TrayIcon(HWND h, DWORD op) {
     NOTIFYICONDATAW n{sizeof(n)};
     n.hWnd = h; n.uID = 1; n.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE; n.uCallbackMessage = WM_APP;
     n.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512) /* IDI_APPLICATION */);
-    swprintf_s(n.szTip, L"QuadSplit %dx%d", g_cols, g_rows);
+    swprintf_s(n.szTip, L"QuadSplit: %d across × %d down", g_cols, g_rows);
     Shell_NotifyIconW(op, &n);
 }
 
@@ -710,9 +710,10 @@ static void ShowMenu(HWND h) {
     static const int L[][2] = {{2, 1}, {1, 2}, {3, 1}, {2, 2}, {3, 2}, {4, 2}};
     HMENU m = CreatePopupMenu();
     for (int i = 0; i < 6; i++) {
-        wchar_t t[16]; swprintf_s(t, L"%dx%d", L[i][0], L[i][1]);
-        AppendMenuW(m, MF_STRING | (L[i][0] == g_cols && L[i][1] == g_rows ? MF_CHECKED : 0) |
-            (Valid(L[i][0], L[i][1], g_phys.w, g_phys.h) ? 0 : MF_GRAYED), 100 + i, t);
+        bool ok = Valid(L[i][0], L[i][1], g_phys.w, g_phys.h);
+        wchar_t t[64]; swprintf_s(t, L"%d across × %d down", L[i][0], L[i][1]);
+        if (ok) swprintf_s(t + wcslen(t), 64 - wcslen(t), L"\t%dx%d each", g_phys.w / L[i][0], g_phys.h / L[i][1]);
+        AppendMenuW(m, MF_STRING | (L[i][0] == g_cols && L[i][1] == g_rows ? MF_CHECKED : 0) | (ok ? 0 : MF_GRAYED), 100 + i, t);
     }
     g_menuPhys = ListPhys();
     HMENU sub = CreatePopupMenu();
@@ -792,7 +793,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (cmd == L"--grid") {
         int c = 0, r = 0;
-        if (argc < 3 || swscanf_s(argv[2], L"%dx%d", &c, &r) != 2 || !Valid(c, r, 0, 0)) { Err(L"Usage: QuadSplit.exe --grid CxR (1 to 4 each, at least 2 cells)"); return 1; }
+        if (argc < 3 || swscanf_s(argv[2], L"%dx%d", &c, &r) != 2 || !Valid(c, r, 0, 0)) { Err(L"Usage: QuadSplit.exe --grid AxD, A screens across by D down (1 to 4 each, at least 2 screens)"); return 1; }
         SaveLayout(c, r);
     } else if (cmd != L"on") { Err(L"Usage: QuadSplit.exe [on | off | --grid CxR | --list | --selftest]"); return 1; }
 

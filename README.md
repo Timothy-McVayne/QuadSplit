@@ -1,4 +1,4 @@
-# QuadSplit
+﻿# QuadSplit
 
 Split one big monitor into several real virtual monitors on Windows 11. A 4K 48" screen becomes four 1080p 24" screens, and Windows treats each one as its own monitor. Maximize, snapping, per-monitor taskbars, fullscreen video and presentations all work per section, not just per window zone.
 
@@ -30,7 +30,7 @@ Install drivers at the PC itself, not over Remote Desktop. Adding monitors can d
 
 Run `QuadSplit.exe`. It turns on the virtual monitors, arranges them, and adds a tray icon near the clock. The tray menu has:
 
-- **Layout**: 2x1, 1x2, 3x1, 2x2, 3x2 or 4x2. Layouts that don't divide your screen evenly are grayed out.
+- **Layout**: screens across by screens down, such as "2 across × 2 down" or "3 across × 1 down", with each screen's resolution shown. Layouts that don't divide your screen evenly are grayed out.
 - **Display on**: which physical monitor shows the grid, if you have more than one. Other monitors keep working normally.
 - **Turn off (gaming mode)**: removes the virtual monitors and restores your normal layout.
 
@@ -38,7 +38,7 @@ Ctrl+Alt+Q also turns it off. Your choices are saved in `QuadSplit.ini` next to 
 
 Command line options:
 
-- `QuadSplit.exe --grid 3x1` saves a layout and starts.
+- `QuadSplit.exe --grid 3x1` saves a layout (3 screens across, 1 down) and starts.
 - `QuadSplit.exe off` turns off a running instance.
 - `QuadSplit.exe --list` lists monitors.
 - `QuadSplit.exe --selftest` checks the drawing setup and layout math without changing anything.
