@@ -7,7 +7,7 @@ Tools like FancyZones or DisplayFusion monitor splitting only divide the screen 
 ## How it works
 
 1. The open-source [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) (MIT) adds virtual monitors to Windows.
-2. QuadSplit sets the driver to the right count and resolution, and arranges the virtual monitors in a grid that takes the physical monitor's place.
+2. QuadSplit sets the driver to the right count and resolution, and arranges the virtual monitors in a grid that takes the physical monitor's place. The largest screen becomes the main display (the top-left one when all are the same size).
 3. It captures the virtual monitors and draws them 1:1, pixel for pixel, on a fullscreen window over the physical monitor. It draws the mouse pointer itself, right before each frame, so the pointer stays responsive.
 4. Turning it off disables the driver, and Windows restores your normal monitor layout.
 

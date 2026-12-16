@@ -322,6 +322,13 @@ std::vector<RECT> LayoutRects(const Layout& l, int W, int H) {
     for (auto& s : l.s) v.push_back({s.x * u, s.y * k, (s.x + s.w) * u, (s.y + s.h) * k});
     return v;
 }
+// The main display: the largest screen; ties go to the earliest (screen 0 is top-left).
+int MainScreen(const std::vector<RECT>& rs) {
+    int m = 0;
+    auto area = [](const RECT& r) { return (long long)(r.right - r.left) * (r.bottom - r.top); };
+    for (int i = 1; i < (int)rs.size(); i++) if (area(rs[i]) > area(rs[m])) m = i;
+    return m;
+}
 static std::vector<SIZE> DistinctSizes(const std::vector<RECT>& rs) {
     std::vector<SIZE> v;
     for (auto& r : rs) {
@@ -404,6 +411,7 @@ static int SelfTest() {
     chk(L"LayoutRects 2+1 on 3840x2160", lr.size() == 3 && lr[0].left == 0 && lr[0].top == 0 && lr[0].right == 1920 && lr[0].bottom == 1080 &&
         lr[1].left == 1920 && lr[1].top == 0 && lr[1].right == 3840 && lr[1].bottom == 1080 &&
         lr[2].left == 0 && lr[2].top == 1080 && lr[2].right == 3840 && lr[2].bottom == 2160);
+    chk(L"MainScreen: wide screen in 2+1, top-left in 2x2", MainScreen(lr) == 2 && MainScreen(LayoutRects(FindLayout(L"2x2"), 3840, 2160)) == 0);
     std::ifstream f(kXml, std::ios::binary);
     std::string real((std::istreambuf_iterator<char>(f)), {});
     size_t rs = real.find("<resolutions>"); // patch to the file's own current values (the tray changes them)
@@ -663,18 +671,21 @@ static bool Configure() {
         if (r != DISP_CHANGE_SUCCESSFUL) Err(name + L": display change failed, code " + std::to_wstring(r));
         return r == DISP_CHANGE_SUCCESSFUL;
     };
+    // The largest screen is the main display; Windows needs the main display at (0,0), so shift everything by its corner.
+    const int m = MainScreen(rects);
+    const POINT P{rects[m].left, rects[m].top};
     for (int i = 0; i < n; i++) {
         DEVMODEW dm{}; dm.dmSize = sizeof(dm);
         dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
-        const RECT& rc = rects[i]; dm.dmPosition.x = rc.left; dm.dmPosition.y = rc.top; dm.dmPelsWidth = rc.right - rc.left; dm.dmPelsHeight = rc.bottom - rc.top; dm.dmDisplayFrequency = best.hz;
-        if (!apply(g_virt[i], dm, CDS_UPDATEREGISTRY | CDS_NORESET | (i == 0 ? CDS_SET_PRIMARY : 0))) return false;
+        const RECT& rc = rects[i]; dm.dmPosition.x = rc.left - P.x; dm.dmPosition.y = rc.top - P.y; dm.dmPelsWidth = rc.right - rc.left; dm.dmPelsHeight = rc.bottom - rc.top; dm.dmDisplayFrequency = best.hz;
+        if (!apply(g_virt[i], dm, CDS_UPDATEREGISTRY | CDS_NORESET | (i == m ? CDS_SET_PRIMARY : 0))) return false;
     }
     std::vector<RECT> orc;
     for (auto& o : others) orc.push_back({o.pos.x, o.pos.y, o.pos.x + o.w, o.pos.y + o.h});
     auto np = PlaceOthers(anchor, orc, best.w);
     others.push_back(best); // target last, matching np
     for (size_t k = 0; k < others.size(); k++) {
-        DEVMODEW pm{}; pm.dmSize = sizeof(pm); pm.dmFields = DM_POSITION; pm.dmPosition.x = np[k].x; pm.dmPosition.y = np[k].y;
+        DEVMODEW pm{}; pm.dmSize = sizeof(pm); pm.dmFields = DM_POSITION; pm.dmPosition.x = np[k].x - P.x; pm.dmPosition.y = np[k].y - P.y;
         if (!apply(others[k].name, pm, CDS_UPDATEREGISTRY | CDS_NORESET)) return false;
     }
     LONG r = ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
