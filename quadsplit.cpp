@@ -63,6 +63,7 @@ static int g_cols = 2, g_rows = 2;
 struct Phys { std::wstring name; int w = 0, h = 0, hz = 0; std::wstring path, fname; POINT pos{}; };
 static std::wstring g_targetPath; // saved monitorDevicePath, empty = largest
 static std::atomic<int> g_inflight; // FrameArrived handlers currently running
+static HANDLE g_dirty; // auto-reset; set when any source delivers a new frame
 static Phys g_phys;
 static std::vector<std::wstring> g_virt; // virtual display names, sorted by display number
 static const wchar_t kVddName[] = L"Virtual Display Driver";
@@ -103,6 +104,7 @@ static void OnFrame(Src& s, Direct3D11CaptureFramePool const& pool) {
         }
         g_ctx->CopyResource(s.tex.get(), src.get());
     }
+    SetEvent(g_dirty);
     // Pool buffers keep the old size until recreated; do it after the copy so this frame is not lost.
     if (cs.Width != s.sz.Width || cs.Height != s.sz.Height)
         pool.Recreate(g_winrtDev, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, cs);
@@ -716,6 +718,7 @@ static Stop RunCompositor() {
     check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dxgiDev.get(), insp.put()));
     g_winrtDev = insp.as<IDirect3DDevice>();
 
+    g_dirty = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     auto interop = get_activation_factory<GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
     for (auto& s : g_src) {
         check_hresult(interop->CreateForMonitor(s.mon.h, guid_of<GraphicsCaptureItem>(), put_abi(s.item)));
@@ -735,12 +738,31 @@ static Stop RunCompositor() {
 
     ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
     SetTimer(g_hwnd, 1, 500, nullptr);
+    // Raw mouse input wakes the loop on every move, even though our window never has focus.
+    RAWINPUTDEVICE rid{0x01, 0x02, RIDEV_INPUTSINK, g_hwnd};
+    RegisterRawInputDevices(&rid, 1, sizeof(rid));
 
+    // Draw only when a source has a new frame or the pointer changed; an idle desktop costs nothing.
+    POINT lastPos{LONG_MIN, LONG_MIN}; HCURSOR lastCur = nullptr; bool lastShow = false;
+    auto pointerState = [](POINT& p, HCURSOR& c, bool& show) {
+        CURSORINFO ci{}; ci.cbSize = sizeof(ci);
+        show = GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING); c = ci.hCursor;
+        if (!GetPhysicalCursorPos(&p)) p = {LONG_MIN, LONG_MIN};
+    };
     while (!g_req) {
-        if (MsgWaitForMultipleObjects(1, &frameWait, FALSE, 1000, QS_ALLINPUT) == WAIT_OBJECT_0) {
+        bool dirty = MsgWaitForMultipleObjects(1, &g_dirty, FALSE, 1000, QS_ALLINPUT) == WAIT_OBJECT_0;
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+        POINT p; HCURSOR c; bool show;
+        pointerState(p, c, show);
+        if (!dirty && p.x == lastPos.x && p.y == lastPos.y && c == lastCur && show == lastShow) continue;
+
+        WaitForSingleObject(frameWait, 100); // pace to the display, so the pointer is sampled as late as possible
+        {
             std::lock_guard lk(g_mtx);
-            const float black[4]{};
-            g_ctx->ClearRenderTargetView(rtv.get(), black);
+            bool covered = true; // flip-discard back buffers start undefined: clear only if a cell would show garbage
+            for (auto& s : g_src) covered = covered && s.tex && s.sz.Width >= cw && s.sz.Height >= ch;
+            if (!covered) { const float black[4]{}; g_ctx->ClearRenderTargetView(rtv.get(), black); }
             for (auto& s : g_src) {
                 if (!s.tex) continue;
                 D3D11_BOX box{0, 0, 0, (UINT)std::min<int>(s.sz.Width, cw), (UINT)std::min<int>(s.sz.Height, ch), 1};
@@ -749,9 +771,10 @@ static Stop RunCompositor() {
             DrawPointer(rtv.get(), tw, th);
             sc->Present(1, 0);
         }
-        MSG msg;
-        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+        pointerState(lastPos, lastCur, lastShow);
     }
+    rid.dwFlags = RIDEV_REMOVE; rid.hwndTarget = nullptr;
+    RegisterRawInputDevices(&rid, 1, sizeof(rid));
 
     // teardown, complete enough to run Configure + compositor again in this process
     ClipCursor(nullptr);
@@ -765,6 +788,7 @@ static Stop RunCompositor() {
     rtv = nullptr; bb = nullptr; sc = nullptr; sc1 = nullptr;
     g_ctx->ClearState(); g_ctx->Flush();
     CloseHandle(frameWait);
+    CloseHandle(g_dirty); g_dirty = nullptr; // capture handlers are done (g_inflight drained above)
     DestroyWindow(g_hwnd); g_hwnd = nullptr;
     g_cur = CurTex{};
     g_vs = nullptr; g_ps = nullptr; g_cb = nullptr; g_samp = nullptr; g_blendColor = nullptr; g_blendInvert = nullptr;
