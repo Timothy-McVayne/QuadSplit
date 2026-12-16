@@ -8,6 +8,8 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
+// From d3dkmthk.h (exported by gdi32); declared here because that header needs kernel-mode types.
+extern "C" LONG APIENTRY D3DKMTSetProcessSchedulingPriorityClass(HANDLE process, int priorityClass);
 #include <dxgi1_3.h>
 #include <dwmapi.h>
 #include <shellscalingapi.h>
@@ -771,6 +773,9 @@ static Stop RunCompositor() {
     auto dxgiDev = g_dev.as<IDXGIDevice>();
     // Default lets DXGI queue 3 frames (~25 ms at 120 Hz); 1 keeps us at most one frame behind.
     g_dev.as<IDXGIDevice1>()->SetMaximumFrameLatency(1);
+    // A game can keep the GPU ~100% busy; our few copies must run ahead of it or frames reach the screen late.
+    dxgiDev->SetGPUThreadPriority(7); // needs admin, which QuadSplit always has
+    D3DKMTSetProcessSchedulingPriorityClass(GetCurrentProcess(), 4 /* D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH */);
     InitGfx();
     com_ptr<IDXGIAdapter> adapter; check_hresult(dxgiDev->GetAdapter(adapter.put()));
     com_ptr<IDXGIFactory2> factory; check_hresult(adapter->GetParent(guid_of<IDXGIFactory2>(), factory.put_void()));
