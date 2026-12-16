@@ -11,7 +11,6 @@
 // From d3dkmthk.h (exported by gdi32); declared here because that header needs kernel-mode types.
 extern "C" LONG APIENTRY D3DKMTSetProcessSchedulingPriorityClass(HANDLE process, int priorityClass);
 #include <dxgi1_3.h>
-#include <dxgi1_4.h>
 #include <dwmapi.h>
 #include <shellscalingapi.h>
 #include <winrt/Windows.Foundation.h>
@@ -44,12 +43,13 @@ using namespace winrt::Windows::Graphics::DirectX::Direct3D11;
 #define IDC_ARROW_W MAKEINTRESOURCEW(32512)
 struct Mon { HMONITOR h; std::wstring name; RECT rc; RECT work; bool primary; };
 
-// Pending repaint area per swapchain buffer (cell-local pixels; empty = nothing pending).
-// FLIP_SEQUENTIAL buffers keep their contents, so a change must be repainted into both.
+// Pending repaint area (cell-local pixels; empty = nothing pending). With FLIP_SEQUENTIAL and 2 buffers the back
+// buffer holds the frame from two presents ago, so each draw repaints what changed over the last two intervals.
+// That needs no buffer index (D3D11 always reports 0) and stays right if a present is skipped.
 struct DirtyTracker {
-    RECT r[2]{};
-    void Add(const RECT& a) { UnionRect(&r[0], &r[0], &a); UnionRect(&r[1], &r[1], &a); }
-    RECT Take(int b) { RECT t = r[b]; r[b] = {}; return t; }
+    RECT cur{}, prev{};
+    void Add(const RECT& a) { UnionRect(&cur, &cur, &a); }
+    RECT Take() { RECT t; UnionRect(&t, &cur, &prev); prev = cur; cur = {}; return t; }
 };
 // A rect in target coordinates, intersected with the cell at (cx,cy) of size cw x ch, as cell-local coordinates.
 static RECT ToCell(const RECT& p, int cx, int cy, int cw, int ch) {
@@ -91,7 +91,7 @@ static const wchar_t kTrayCls[] = L"QuadSplitTray";
 static std::vector<Src> g_src;
 static Mon g_target;
 static RECT g_clip;
-static RECT g_ptrRect[2]; // pointer rect last drawn into each swapchain buffer, target coords
+static RECT g_ptrRect[2]; // pointer rects of the last two draws, newest first, target coords
 
 static BOOL CALLBACK EnumMon(HMONITOR h, HDC, LPRECT, LPARAM) {
     MONITORINFOEXW mi{}; mi.cbSize = sizeof(mi);
@@ -445,8 +445,8 @@ static int SelfTest() {
     std::string gn = gp == std::string::npos || gpe == std::string::npos ? "" : real.substr(gp + 14, gpe - gp - 14);
     auto num = [&](const char* tag, size_t from) { size_t q = real.find(tag, from); return q == std::string::npos ? 0 : atoi(real.c_str() + q + strlen(tag)); };
     DirtyTracker dt; const RECT dr{10, 10, 50, 50}; dt.Add(dr);
-    RECT t0 = dt.Take(0), t0b = dt.Take(0), t1 = dt.Take(1);
-    chk(L"DirtyTracker: buffer 0 takes and clears only itself, buffer 1 still has it", EqualRect(&t0, &dr) && IsRectEmpty(&t0b) && EqualRect(&t1, &dr));
+    RECT t1 = dt.Take(), t2 = dt.Take(), t3 = dt.Take();
+    chk(L"DirtyTracker: a change is repainted in the next two draws, then not", EqualRect(&t1, &dr) && EqualRect(&t2, &dr) && IsRectEmpty(&t3));
     RECT c1 = ToCell({100, 50, 150, 90}, 80, 40, 100, 100), c2 = ToCell({60, 30, 100, 60}, 80, 40, 100, 100), c3 = ToCell({0, 0, 10, 10}, 80, 40, 100, 100);
     chk(L"ToCell: pointer rect to cell-local coords", c1.left == 20 && c1.top == 10 && c1.right == 70 && c1.bottom == 50 &&
         c2.left == 0 && c2.top == 0 && c2.right == 20 && c2.bottom == 20 && IsRectEmpty(&c3));
@@ -824,7 +824,7 @@ static Stop RunCompositor() {
     sd.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     com_ptr<IDXGISwapChain1> sc1;
     check_hresult(factory->CreateSwapChainForHwnd(g_dev.get(), g_hwnd, &sd, nullptr, nullptr, sc1.put()));
-    auto sc = sc1.as<IDXGISwapChain3>();
+    auto sc = sc1.as<IDXGISwapChain2>();
     check_hresult(sc->SetMaximumFrameLatency(1));
     HANDLE frameWait = sc->GetFrameLatencyWaitableObject();
     com_ptr<ID3D11Texture2D> bb; check_hresult(sc->GetBuffer(0, guid_of<ID3D11Texture2D>(), bb.put_void()));
@@ -862,6 +862,7 @@ static Stop RunCompositor() {
 
     // Draw only when a source has a new frame or the pointer changed; an idle desktop costs nothing.
     POINT lastPos{LONG_MIN, LONG_MIN}; HCURSOR lastCur = nullptr; bool lastShow = false;
+    bool shown = false; // has a present succeeded yet
     auto pointerState = [](POINT& p, HCURSOR& c, bool& show) {
         CURSORINFO ci{}; ci.cbSize = sizeof(ci);
         show = GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING); c = ci.hCursor;
@@ -878,7 +879,6 @@ static Stop RunCompositor() {
         WaitForSingleObject(frameWait, 100); // pace to the display, so the pointer is sampled as late as possible
         {
             std::lock_guard lk(g_mtx);
-            const int b = (int)sc->GetCurrentBackBufferIndex();
             bool covered = true; // back buffers start undefined: clear and repaint everything only if a cell would show garbage
             for (auto& s : g_src) covered = covered && s.ftex && s.sz.Width >= s.mon.rc.right - s.mon.rc.left && s.sz.Height >= s.mon.rc.bottom - s.mon.rc.top;
             if (!covered) { const float black[4]{}; g_ctx->ClearRenderTargetView(rtv.get(), black); }
@@ -888,21 +888,24 @@ static Stop RunCompositor() {
                 if (!s.ftex) continue; // no frame yet: keeps its pending dirty
                 const int mw = s.mon.rc.right - s.mon.rc.left, mh = s.mon.rc.bottom - s.mon.rc.top;
                 const RECT clip{0, 0, std::min({(int)s.sz.Width, mw, tw - s.cx}), std::min({(int)s.sz.Height, mh, th - s.cy})};
-                RECT area = s.dirty.Take(b);
+                RECT area = s.dirty.Take();
                 if (!covered) area = clip;
-                else { RECT pc = ToCell(g_ptrRect[b], s.cx, s.cy, mw, mh); UnionRect(&area, &area, &pc); } // erase the old pointer in this buffer
+                else for (auto& old : g_ptrRect) { RECT pc = ToCell(old, s.cx, s.cy, mw, mh); UnionRect(&area, &area, &pc); } // erase the last two pointers
                 IntersectRect(&area, &area, &clip);
                 if (IsRectEmpty(&area)) continue;
                 D3D11_BOX box{(UINT)area.left, (UINT)area.top, 0, (UINT)area.right, (UINT)area.bottom, 1};
                 g_ctx->CopySubresourceRegion(bb.get(), 0, (UINT)(s.cx + area.left), (UINT)(s.cy + area.top), 0, s.ftex.get(), 0, &box);
                 add({s.cx + area.left, s.cy + area.top, s.cx + area.right, s.cy + area.bottom});
             }
-            add(g_ptrRect[b]); add(g_ptrRect[1 - b]); // where the pointer was in this buffer and in the last presented one
+            add(g_ptrRect[0]); add(g_ptrRect[1]);
             RECT pr = DrawPointer(rtv.get(), tw, th);
-            add(pr); g_ptrRect[b] = pr;
+            add(pr); g_ptrRect[1] = g_ptrRect[0]; g_ptrRect[0] = pr;
             DXGI_PRESENT_PARAMETERS pp{};
-            if (covered && !pres.empty()) { pp.DirtyRectsCount = (UINT)pres.size(); pp.pDirtyRects = pres.data(); } // else present in full
-            sc->Present1(1, 0, &pp);
+            // The first present of a swapchain must be full (there is no previous frame for dirty rects to refer to).
+            if (covered && shown && !pres.empty()) { pp.DirtyRectsCount = (UINT)pres.size(); pp.pDirtyRects = pres.data(); } // else present in full
+            HRESULT phr = sc->Present1(1, 0, &pp);
+            if (phr == DXGI_ERROR_INVALID_CALL && pp.DirtyRectsCount) { pp = {}; phr = sc->Present1(1, 0, &pp); } // never leave the screen without a frame
+            if (SUCCEEDED(phr)) shown = true;
         }
         pointerState(lastPos, lastCur, lastShow);
     }
