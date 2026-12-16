@@ -674,7 +674,9 @@ static bool Configure() {
     // The largest screen is the main display; Windows needs the main display at (0,0), so shift everything by its corner.
     const int m = MainScreen(rects);
     const POINT P{rects[m].left, rects[m].top};
-    for (int i = 0; i < n; i++) {
+    // Stage the new main display first: Windows rejects moving the current main display off (0,0) until another is primary.
+    for (int k = 0; k < n; k++) {
+        const int i = k == 0 ? m : (k <= m ? k - 1 : k);
         DEVMODEW dm{}; dm.dmSize = sizeof(dm);
         dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
         const RECT& rc = rects[i]; dm.dmPosition.x = rc.left - P.x; dm.dmPosition.y = rc.top - P.y; dm.dmPelsWidth = rc.right - rc.left; dm.dmPelsHeight = rc.bottom - rc.top; dm.dmDisplayFrequency = best.hz;
