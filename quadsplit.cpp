@@ -647,7 +647,10 @@ static bool Configure() {
         DXGI_ADAPTER_DESC1 dsc{}; ad->GetDesc1(&dsc);
         char b[256]{}; WideCharToMultiByte(CP_UTF8, 0, dsc.Description, -1, b, sizeof(b), nullptr, nullptr); gpu = b;
     }
-    std::string patched = PatchVddXml(xml, n, DistinctSizes(rects), best.hz, gpu);
+    // Virtual screens at twice the panel's rate (up to 240): their clocks drift against the panel's, and at equal
+    // rates that drift makes frames repeat or drop. At 2x there is always a fresh frame for each panel refresh.
+    const int vhz = best.hz * 2 <= 240 ? best.hz * 2 : best.hz;
+    std::string patched = PatchVddXml(xml, n, DistinctSizes(rects), vhz, gpu);
     bool changed = patched != xml;
     if (changed) {
         std::ofstream f(kXml, std::ios::binary | std::ios::trunc);
@@ -681,7 +684,7 @@ static bool Configure() {
         const int i = k == 0 ? m : (k <= m ? k - 1 : k);
         DEVMODEW dm{}; dm.dmSize = sizeof(dm);
         dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
-        const RECT& rc = rects[i]; dm.dmPosition.x = rc.left - P.x; dm.dmPosition.y = rc.top - P.y; dm.dmPelsWidth = rc.right - rc.left; dm.dmPelsHeight = rc.bottom - rc.top; dm.dmDisplayFrequency = best.hz;
+        const RECT& rc = rects[i]; dm.dmPosition.x = rc.left - P.x; dm.dmPosition.y = rc.top - P.y; dm.dmPelsWidth = rc.right - rc.left; dm.dmPelsHeight = rc.bottom - rc.top; dm.dmDisplayFrequency = vhz;
         if (!apply(g_virt[i], dm, CDS_UPDATEREGISTRY | CDS_NORESET | (i == m ? CDS_SET_PRIMARY : 0))) return false;
     }
     std::vector<RECT> orc;
@@ -724,7 +727,13 @@ static BOOL CALLBACK EnumWin(HWND w, LPARAM lp) {
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_TIMER) {
         ClipCursor(&g_clip);
-        SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        // Re-raise only when a visible window above ours overlaps it: an unneeded z-order change can make DWM
+        // drop out of direct flip for a frame, which shows up as a hitch every timer tick.
+        RECT me, o, x; GetWindowRect(h, &me);
+        for (HWND a = GetWindow(h, GW_HWNDPREV); a; a = GetWindow(a, GW_HWNDPREV))
+            if (IsWindowVisible(a) && GetWindowRect(a, &o) && IntersectRect(&x, &me, &o)) {
+                SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); break;
+            }
         EnumCtx e{{g_src[0].mon.work.left, g_src[0].mon.work.top, 0, 0}};
         EnumWindows(EnumWin, (LPARAM)&e);
         return 0;
