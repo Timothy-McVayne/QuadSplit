@@ -32,7 +32,7 @@ To remove everything: choose Turn off, then run `QuadSplit.exe --uninstall-drive
 
 Run `QuadSplit.exe`. It turns on the virtual monitors, arranges them, and adds a tray icon near the clock. The tray menu has:
 
-- **Layout**: screens across by screens down, such as "2 across × 2 down" or "3 across × 1 down", with each screen's resolution shown. Layouts that don't divide your screen evenly are grayed out.
+- **Layout**: screens across by screens down, such as "2 across × 2 down" or "3 across × 1 down", with each screen's resolution shown. Layouts that don't divide your screen evenly are grayed out. Two mixed layouts have screens of different sizes: "2 on top, 1 wide below" (two 1920x1080 over one 3840x1080 on a 3840x2160 panel) and "1 wide on top, 2 below".
 - **Display on**: which physical monitor shows the grid, if you have more than one. Other monitors keep working normally.
 - **Turn off (gaming mode)**: removes the virtual monitors and restores your normal layout.
 
@@ -40,7 +40,7 @@ Ctrl+Alt+Q also turns it off. Your choices are saved in `QuadSplit.ini` next to 
 
 Command line options:
 
-- `QuadSplit.exe --grid 3x1` saves a layout (3 screens across, 1 down) and starts.
+- `QuadSplit.exe --grid 3x1` saves a layout (3 screens across, 1 down) and starts. `--grid 2+1` and `--grid 1+2` select the two mixed layouts.
 - `QuadSplit.exe off` turns off a running instance.
 - `QuadSplit.exe --list` lists monitors.
 - `QuadSplit.exe --selftest` checks the drawing setup and layout math without changing anything.

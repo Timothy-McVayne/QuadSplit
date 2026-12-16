@@ -59,7 +59,6 @@ static HWND g_hwnd;
 static std::vector<Mon> g_mons;
 enum Stop { Relayout = 1, TurnOff = 2 };
 static std::atomic<int> g_req; // set by the tray thread, polled by the compositor
-static int g_cols = 2, g_rows = 2;
 struct Phys { std::wstring name; int w = 0, h = 0, hz = 0; std::wstring path, fname; POINT pos{}; };
 static std::wstring g_targetPath; // saved monitorDevicePath, empty = largest
 static std::atomic<int> g_inflight; // FrameArrived handlers currently running
@@ -291,9 +290,48 @@ static bool Valid(int c, int r, int w, int h) {
     return c >= 1 && c <= 4 && r >= 1 && r <= 4 && c * r >= 2 && w % c == 0 && h % r == 0;
 }
 
-POINT CellPos(int i, int cols, int cw, int ch) { return {(i % cols) * cw, (i / cols) * ch}; }
+// A layout: a unit grid (uc x ur) and screens in those units. Screen 0 is the one at (0,0), the primary.
+struct Scr { int x, y, w, h; };
+struct Layout { std::wstring key, label; int uc, ur; std::vector<Scr> s; };
 
-std::string PatchVddXml(std::string x, int count, int w, int h, int hz, const std::string& gpu) {
+static Layout Grid(int c, int r) {
+    Layout l{std::to_wstring(c) + L"x" + std::to_wstring(r), std::to_wstring(c) + L" across \u00d7 " + std::to_wstring(r) + L" down", c, r, {}};
+    for (int i = 0; i < c * r; i++) l.s.push_back({i % c, i / c, 1, 1});
+    return l;
+}
+static const std::vector<Layout>& Presets() {
+    static const std::vector<Layout> v = {Grid(2, 1), Grid(1, 2), Grid(3, 1), Grid(2, 2), Grid(3, 2), Grid(4, 2),
+        {L"2+1", L"2 on top, 1 wide below", 2, 2, {{0, 0, 1, 1}, {1, 0, 1, 1}, {0, 1, 2, 1}}},
+        {L"1+2", L"1 wide on top, 2 below", 2, 2, {{0, 0, 2, 1}, {0, 1, 1, 1}, {1, 1, 1, 1}}}};
+    return v;
+}
+static bool KnownKey(const std::wstring& key) {
+    for (auto& l : Presets()) if (l.key == key) return true;
+    int c = 0, r = 0; return swscanf_s(key.c_str(), L"%dx%d", &c, &r) == 2 && Valid(c, r, 0, 0);
+}
+static Layout FindLayout(const std::wstring& key) {
+    for (auto& l : Presets()) if (l.key == key) return l;
+    int c = 0, r = 0;
+    return swscanf_s(key.c_str(), L"%dx%d", &c, &r) == 2 && Valid(c, r, 0, 0) ? Grid(c, r) : Grid(2, 2);
+}
+static bool LayoutOk(const Layout& l, int w, int h) { return w % l.uc == 0 && h % l.ur == 0; }
+
+// Pixel rects of the screens within a W x H target, origin (0,0).
+std::vector<RECT> LayoutRects(const Layout& l, int W, int H) {
+    std::vector<RECT> v; int u = W / l.uc, k = H / l.ur;
+    for (auto& s : l.s) v.push_back({s.x * u, s.y * k, (s.x + s.w) * u, (s.y + s.h) * k});
+    return v;
+}
+static std::vector<SIZE> DistinctSizes(const std::vector<RECT>& rs) {
+    std::vector<SIZE> v;
+    for (auto& r : rs) {
+        SIZE z{r.right - r.left, r.bottom - r.top};
+        if (std::none_of(v.begin(), v.end(), [&](const SIZE& q) { return q.cx == z.cx && q.cy == z.cy; })) v.push_back(z);
+    }
+    return v;
+}
+
+std::string PatchVddXml(std::string x, int count, const std::vector<SIZE>& sizes, int hz, const std::string& gpu) {
     const std::string nl = x.find("\r\n") != std::string::npos ? "\r\n" : "\n";
     size_t c = x.find("<count>", x.find("<monitors>")), ce = x.find("</count>", c);
     if (c != std::string::npos && ce != std::string::npos) x.replace(c + 7, ce - c - 7, std::to_string(count));
@@ -302,12 +340,14 @@ std::string PatchVddXml(std::string x, int count, int w, int h, int hz, const st
         if (g != std::string::npos && ge != std::string::npos) x.replace(g + 14, ge - g - 14, gpu); // shortcut: no XML escaping, GPU names have no & < >
     }
     size_t a = x.find("<resolutions>"), b = x.find("</resolutions>", a);
-    if (a != std::string::npos && b != std::string::npos)
-        x.replace(a, b + 14 - a, "<resolutions>" + nl + "        <resolution>" + nl +
-            "            <width>" + std::to_string(w) + "</width>" + nl +
-            "            <height>" + std::to_string(h) + "</height>" + nl +
-            "            <refresh_rate>" + std::to_string(hz) + "</refresh_rate>" + nl +
-            "        </resolution>" + nl + "    </resolutions>");
+    if (a != std::string::npos && b != std::string::npos) {
+        std::string body = "<resolutions>" + nl;
+        for (auto& z : sizes)
+            body += "        <resolution>" + nl + "            <width>" + std::to_string(z.cx) + "</width>" + nl +
+                    "            <height>" + std::to_string(z.cy) + "</height>" + nl +
+                    "            <refresh_rate>" + std::to_string(hz) + "</refresh_rate>" + nl + "        </resolution>" + nl;
+        x.replace(a, b + 14 - a, body + "    </resolutions>");
+    }
     return x;
 }
 
@@ -316,15 +356,23 @@ static std::wstring ExeDir() {
     std::wstring s = p; return s.substr(0, s.find_last_of(L'\\') + 1);
 }
 static std::wstring IniPath() { return ExeDir() + L"QuadSplit.ini"; }
+static std::mutex g_layMtx; // the tray thread reads the layout while Configure reloads it
+static Layout g_layout = Grid(2, 2);
+static Layout g_active; // the layout Configure arranged; main thread only
+static Layout CurLayout() { std::lock_guard lk(g_layMtx); return g_layout; }
 static void LoadLayout() {
-    int c = GetPrivateProfileIntW(L"layout", L"cols", 2, IniPath().c_str()), r = GetPrivateProfileIntW(L"layout", L"rows", 2, IniPath().c_str());
-    if (!Valid(c, r, 0, 0)) c = r = 2;
-    g_cols = c; g_rows = r;
+    wchar_t k[64]{}; GetPrivateProfileStringW(L"layout", L"layout", L"", k, 64, IniPath().c_str());
+    std::wstring key = k;
+    if (key.empty()) { // older ini: cols/rows
+        int c = GetPrivateProfileIntW(L"layout", L"cols", 0, IniPath().c_str()), r = GetPrivateProfileIntW(L"layout", L"rows", 0, IniPath().c_str());
+        key = std::to_wstring(c) + L"x" + std::to_wstring(r);
+    }
+    { std::lock_guard lk(g_layMtx); g_layout = FindLayout(key); }
     wchar_t b[512]{}; GetPrivateProfileStringW(L"layout", L"target", L"", b, 512, IniPath().c_str()); g_targetPath = b;
 }
-static void SaveLayout(int c, int r) {
-    WritePrivateProfileStringW(L"layout", L"cols", std::to_wstring(c).c_str(), IniPath().c_str());
-    WritePrivateProfileStringW(L"layout", L"rows", std::to_wstring(r).c_str(), IniPath().c_str());
+static void SaveLayout(const std::wstring& key) {
+    WritePrivateProfileStringW(L"layout", L"layout", key.c_str(), IniPath().c_str());
+    std::lock_guard lk(g_layMtx); g_layout = FindLayout(key);
 }
 static void Err(const std::wstring& m) { MessageBoxW(nullptr, m.c_str(), L"QuadSplit", MB_OK | MB_ICONERROR | MB_TOPMOST); }
 
@@ -343,13 +391,19 @@ static int SelfTest() {
         "<resolution><width>1</width><height>2</height><refresh_rate>3</refresh_rate></resolution>"
         "<resolution><width>4</width><height>5</height><refresh_rate>6</refresh_rate></resolution>"
         "<resolution><width>7</width><height>8</height><refresh_rate>9</refresh_rate></resolution></resolutions>";
-    std::string p1 = PatchVddXml(sample, 6, 1280, 1080, 120, "GPU One");
+    std::string p1 = PatchVddXml(sample, 6, {{1280, 1080}}, 120, "GPU One");
     chk(L"PatchVddXml count 6, one 1280x1080@120", p1.find("<count>6</count>") != std::string::npos && p1.find("<friendlyname>GPU One</friendlyname>") != std::string::npos && count(p1, "<resolution>") == 1 &&
         p1.find("<width>1280</width>") != std::string::npos && p1.find("<height>1080</height>") != std::string::npos &&
         p1.find("<refresh_rate>120</refresh_rate>") != std::string::npos);
-    chk(L"PatchVddXml idempotent", PatchVddXml(p1, 6, 1280, 1080, 120, "GPU One") == p1);
-    POINT cp = CellPos(4, 3, 1280, 1080);
-    chk(L"CellPos(4, 3 cols, 1280x1080) = (1280,1080)", cp.x == 1280 && cp.y == 1080);
+    chk(L"PatchVddXml idempotent", PatchVddXml(p1, 6, {{1280, 1080}}, 120, "GPU One") == p1);
+    std::string p2 = PatchVddXml(sample, 3, {{1920, 1080}, {3840, 1080}}, 120, "GPU One");
+    chk(L"PatchVddXml two sizes, idempotent", count(p2, "<resolution>") == 2 && p2.find("<width>1920</width>") != std::string::npos &&
+        p2.find("<width>3840</width>") != std::string::npos && p2.find("<count>3</count>") != std::string::npos &&
+        PatchVddXml(p2, 3, {{1920, 1080}, {3840, 1080}}, 120, "GPU One") == p2);
+    auto lr = LayoutRects(FindLayout(L"2+1"), 3840, 2160);
+    chk(L"LayoutRects 2+1 on 3840x2160", lr.size() == 3 && lr[0].left == 0 && lr[0].top == 0 && lr[0].right == 1920 && lr[0].bottom == 1080 &&
+        lr[1].left == 1920 && lr[1].top == 0 && lr[1].right == 3840 && lr[1].bottom == 1080 &&
+        lr[2].left == 0 && lr[2].top == 1080 && lr[2].right == 3840 && lr[2].bottom == 2160);
     std::ifstream f(kXml, std::ios::binary);
     std::string real((std::istreambuf_iterator<char>(f)), {});
     size_t rs = real.find("<resolutions>"); // patch to the file's own current values (the tray changes them)
@@ -360,7 +414,10 @@ static int SelfTest() {
     chk(L"PlaceOthers: other stays (-1920,0), target (3840,0)", po.size() == 2 && po[0].x == -1920 && po[0].y == 0 && po[1].x == 3840 && po[1].y == 0);
     auto rb = Rebase({{0, 0}, {1920, 0}}, 1);
     chk(L"Rebase: second display primary gives (-1920,0) and (0,0)", rb[0].x == -1920 && rb[0].y == 0 && rb[1].x == 0 && rb[1].y == 0);
-    chk(L"real vdd_settings.xml unchanged by patch to current values", !real.empty() && PatchVddXml(real, num("<count>", real.find("<monitors>")), num("<width>", rs), num("<height>", rs), num("<refresh_rate>", rs), gn) == real);
+    std::vector<SIZE> rsz; // every resolution in the file, then re-patch with them
+    size_t re = real.find("</resolutions>", rs);
+    for (size_t q = real.find("<resolution>", rs); q != std::string::npos && q < re; q = real.find("<resolution>", q + 1)) rsz.push_back({num("<width>", q), num("<height>", q)});
+    chk(L"real vdd_settings.xml unchanged by patch to current values", !real.empty() && PatchVddXml(real, num("<count>", real.find("<monitors>")), rsz, num("<refresh_rate>", rs), gn) == real);
     return fails ? 1 : 0;
 }
 
@@ -548,10 +605,12 @@ static bool Configure() {
     Phys best = *it;
     std::vector<Phys> others;
     for (auto& q : phys) if (&q != &*it) others.push_back(q);
-    if (!Valid(g_cols, g_rows, best.w, best.h)) {
-        Err(L"Layout " + std::to_wstring(g_cols) + L"x" + std::to_wstring(g_rows) + L" does not divide " + std::to_wstring(best.w) + L"x" +
+    g_active = CurLayout();
+    if (!LayoutOk(g_active, best.w, best.h)) {
+        Err(L"Layout \"" + g_active.label + L"\" does not divide " + std::to_wstring(best.w) + L"x" +
             std::to_wstring(best.h) + L". Run QuadSplit.exe --grid 2x2."); return false;
     }
+    const auto rects = LayoutRects(g_active, best.w, best.h);
     g_phys = best;
     // grid anchor: where the virtual displays are now, else where the target is
     POINT anchor = best.pos; bool have = false;
@@ -567,7 +626,7 @@ static bool Configure() {
     for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &vd, 0); i++)
         if ((vd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) && wcscmp(vd.DeviceString, kVddName))
             WritePrivateProfileStringW(L"restore", L"primary", vd.DeviceName, IniPath().c_str());
-    const int n = g_cols * g_rows, cw = best.w / g_cols, ch = best.h / g_rows;
+    const int n = (int)rects.size();
 
     // 2. driver settings
     std::string xml;
@@ -578,7 +637,7 @@ static bool Configure() {
         DXGI_ADAPTER_DESC1 dsc{}; ad->GetDesc1(&dsc);
         char b[256]{}; WideCharToMultiByte(CP_UTF8, 0, dsc.Description, -1, b, sizeof(b), nullptr, nullptr); gpu = b;
     }
-    std::string patched = PatchVddXml(xml, n, cw, ch, best.hz, gpu);
+    std::string patched = PatchVddXml(xml, n, DistinctSizes(rects), best.hz, gpu);
     bool changed = patched != xml;
     if (changed) {
         std::ofstream f(kXml, std::ios::binary | std::ios::trunc);
@@ -607,12 +666,12 @@ static bool Configure() {
     for (int i = 0; i < n; i++) {
         DEVMODEW dm{}; dm.dmSize = sizeof(dm);
         dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
-        POINT cp = CellPos(i, g_cols, cw, ch); dm.dmPosition.x = cp.x; dm.dmPosition.y = cp.y; dm.dmPelsWidth = cw; dm.dmPelsHeight = ch; dm.dmDisplayFrequency = best.hz;
+        const RECT& rc = rects[i]; dm.dmPosition.x = rc.left; dm.dmPosition.y = rc.top; dm.dmPelsWidth = rc.right - rc.left; dm.dmPelsHeight = rc.bottom - rc.top; dm.dmDisplayFrequency = best.hz;
         if (!apply(g_virt[i], dm, CDS_UPDATEREGISTRY | CDS_NORESET | (i == 0 ? CDS_SET_PRIMARY : 0))) return false;
     }
     std::vector<RECT> orc;
     for (auto& o : others) orc.push_back({o.pos.x, o.pos.y, o.pos.x + o.w, o.pos.y + o.h});
-    auto np = PlaceOthers(anchor, orc, g_cols * cw);
+    auto np = PlaceOthers(anchor, orc, best.w);
     others.push_back(best); // target last, matching np
     for (size_t k = 0; k < others.size(); k++) {
         DEVMODEW pm{}; pm.dmSize = sizeof(pm); pm.dmFields = DM_POSITION; pm.dmPosition.x = np[k].x; pm.dmPosition.y = np[k].y;
@@ -665,13 +724,13 @@ static Stop RunCompositor() {
         if (m.name == g_phys.name) t = &m;
         else if (std::find(g_virt.begin(), g_virt.end(), m.name) != g_virt.end()) srcs.push_back(m);
     }
-    if (!t || (int)srcs.size() != g_cols * g_rows) {
-        Err(L"Expected the physical display and " + std::to_wstring(g_cols * g_rows) + L" virtual monitors, found " + std::to_wstring(srcs.size()) + L" virtual."); return TurnOff;
+    if (!t || srcs.size() != g_active.s.size()) {
+        Err(L"Expected the physical display and " + std::to_wstring(g_active.s.size()) + L" virtual monitors, found " + std::to_wstring(srcs.size()) + L" virtual."); return TurnOff;
     }
     g_target = *t;
     std::sort(srcs.begin(), srcs.end(), [](const Mon& a, const Mon& b) {
         return a.rc.top != b.rc.top ? a.rc.top < b.rc.top : a.rc.left < b.rc.left; });
-    const int tw = t->rc.right - t->rc.left, th = t->rc.bottom - t->rc.top, cw = tw / g_cols, ch = th / g_rows;
+    const int tw = t->rc.right - t->rc.left, th = t->rc.bottom - t->rc.top;
     long minL = LONG_MAX, minT = LONG_MAX;
     for (auto& s : srcs) { minL = std::min(minL, s.rc.left); minT = std::min(minT, s.rc.top); }
     g_clip = {}; // everything except the target, so other physical monitors stay reachable
@@ -679,9 +738,9 @@ static Stop RunCompositor() {
 
     g_src.resize(srcs.size()); // no reallocation until teardown: handlers hold Src references
     for (size_t i = 0; i < srcs.size(); i++) {
-        int col = (srcs[i].rc.left - minL) / cw, row = (srcs[i].rc.top - minT) / ch;
-        if (col >= g_cols || row >= g_rows) { g_src.clear(); Err(L"Virtual monitor " + srcs[i].name + L" is outside the grid."); return TurnOff; }
-        g_src[i].mon = srcs[i]; g_src[i].cx = col * cw; g_src[i].cy = row * ch;
+        int cx = srcs[i].rc.left - minL, cy = srcs[i].rc.top - minT;
+        if (cx + (srcs[i].rc.right - srcs[i].rc.left) > tw || cy + (srcs[i].rc.bottom - srcs[i].rc.top) > th) { g_src.clear(); Err(L"Virtual monitor " + srcs[i].name + L" is outside the target."); return TurnOff; }
+        g_src[i].mon = srcs[i]; g_src[i].cx = cx; g_src[i].cy = cy;
     }
 
     WNDCLASSW wc{}; wc.lpfnWndProc = WndProc; wc.hInstance = GetModuleHandleW(nullptr);
@@ -761,11 +820,12 @@ static Stop RunCompositor() {
         {
             std::lock_guard lk(g_mtx);
             bool covered = true; // flip-discard back buffers start undefined: clear only if a cell would show garbage
-            for (auto& s : g_src) covered = covered && s.tex && s.sz.Width >= cw && s.sz.Height >= ch;
+            for (auto& s : g_src) covered = covered && s.tex && s.sz.Width >= s.mon.rc.right - s.mon.rc.left && s.sz.Height >= s.mon.rc.bottom - s.mon.rc.top;
             if (!covered) { const float black[4]{}; g_ctx->ClearRenderTargetView(rtv.get(), black); }
             for (auto& s : g_src) {
                 if (!s.tex) continue;
-                D3D11_BOX box{0, 0, 0, (UINT)std::min<int>(s.sz.Width, cw), (UINT)std::min<int>(s.sz.Height, ch), 1};
+                D3D11_BOX box{0, 0, 0, (UINT)std::min({(int)s.sz.Width, (int)(s.mon.rc.right - s.mon.rc.left), tw - s.cx}),
+                              (UINT)std::min({(int)s.sz.Height, (int)(s.mon.rc.bottom - s.mon.rc.top), th - s.cy}), 1};
                 g_ctx->CopySubresourceRegion(bb.get(), 0, (UINT)s.cx, (UINT)s.cy, 0, s.tex.get(), 0, &box);
             }
             DrawPointer(rtv.get(), tw, th);
@@ -804,20 +864,27 @@ static void TrayIcon(HWND h, DWORD op) {
     NOTIFYICONDATAW n{sizeof(n)};
     n.hWnd = h; n.uID = 1; n.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE; n.uCallbackMessage = WM_APP;
     n.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512) /* IDI_APPLICATION */);
-    swprintf_s(n.szTip, L"QuadSplit: %d across × %d down", g_cols, g_rows);
+    swprintf_s(n.szTip, L"QuadSplit: %s", CurLayout().label.c_str());
     Shell_NotifyIconW(op, &n);
 }
 
 static std::vector<Phys> g_menuPhys; // tray thread only
 
 static void ShowMenu(HWND h) {
-    static const int L[][2] = {{2, 1}, {1, 2}, {3, 1}, {2, 2}, {3, 2}, {4, 2}};
+    const Layout cur = CurLayout();
     HMENU m = CreatePopupMenu();
-    for (int i = 0; i < 6; i++) {
-        bool ok = Valid(L[i][0], L[i][1], g_phys.w, g_phys.h);
-        wchar_t t[64]; swprintf_s(t, L"%d across × %d down", L[i][0], L[i][1]);
-        if (ok) swprintf_s(t + wcslen(t), 64 - wcslen(t), L"\t%dx%d each", g_phys.w / L[i][0], g_phys.h / L[i][1]);
-        AppendMenuW(m, MF_STRING | (L[i][0] == g_cols && L[i][1] == g_rows ? MF_CHECKED : 0) | (ok ? 0 : MF_GRAYED), 100 + i, t);
+    for (size_t i = 0; i < Presets().size(); i++) {
+        auto& l = Presets()[i];
+        bool ok = LayoutOk(l, g_phys.w, g_phys.h);
+        std::wstring t = l.label;
+        if (ok) {
+            auto sz = DistinctSizes(LayoutRects(l, g_phys.w, g_phys.h));
+            t += L"\t";
+            for (size_t k = 0; k < sz.size(); k++) t += (k ? L" + " : L"") + std::to_wstring(sz[k].cx) + L"x" + std::to_wstring(sz[k].cy);
+            if (sz.size() == 1) t += L" each";
+        }
+        if (i == 6) AppendMenuW(m, MF_SEPARATOR, 0, nullptr); // before the mixed layouts
+        AppendMenuW(m, MF_STRING | (l.key == cur.key ? MF_CHECKED : 0) | (ok ? 0 : MF_GRAYED), 100 + i, t.c_str());
     }
     g_menuPhys = ListPhys();
     HMENU sub = CreatePopupMenu();
@@ -845,10 +912,8 @@ static LRESULT CALLBACK TrayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         int id = LOWORD(w);
         if (id == 1) g_req = TurnOff;
         else if (id >= 100) {
-            static const int L[][2] = {{2, 1}, {1, 2}, {3, 1}, {2, 2}, {3, 2}, {4, 2}};
-            if (id < 106) {
-                g_cols = L[id - 100][0]; g_rows = L[id - 100][1];
-                SaveLayout(g_cols, g_rows); TrayIcon(h, NIM_MODIFY);
+            if (id < 100 + (int)Presets().size()) {
+                SaveLayout(Presets()[id - 100].key); TrayIcon(h, NIM_MODIFY);
             } else if (id >= 200 && id - 200 < (int)g_menuPhys.size())
                 WritePrivateProfileStringW(L"layout", L"target", g_menuPhys[id - 200].path.c_str(), IniPath().c_str());
             else return 0;
@@ -902,9 +967,8 @@ int wmain(int argc, wchar_t** argv) {
         return 0;
     }
     if (cmd == L"--grid") {
-        int c = 0, r = 0;
-        if (argc < 3 || swscanf_s(argv[2], L"%dx%d", &c, &r) != 2 || !Valid(c, r, 0, 0)) { Err(L"Usage: QuadSplit.exe --grid AxD, A screens across by D down (1 to 4 each, at least 2 screens)"); return 1; }
-        SaveLayout(c, r);
+        if (argc < 3 || !KnownKey(argv[2])) { Err(L"Usage: QuadSplit.exe --grid AxD (A screens across by D down, 1 to 4 each, at least 2 screens), or 2+1 or 1+2 for mixed sizes"); return 1; }
+        SaveLayout(argv[2]);
     } else if (cmd != L"on") { Err(L"Usage: QuadSplit.exe [on | off | --grid CxR | --install-driver | --uninstall-driver | --list | --selftest]"); return 1; }
 
     CreateMutexW(nullptr, FALSE, L"QuadSplit.SingleInstance");
