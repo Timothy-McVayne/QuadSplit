@@ -277,6 +277,13 @@ std::vector<POINT> PlaceOthers(POINT anchor, const std::vector<RECT>& others, in
     return v;
 }
 
+// Positions of all displays after making display `primary` the origin.
+std::vector<POINT> Rebase(std::vector<POINT> pos, size_t primary) {
+    POINT o = pos[primary];
+    for (auto& p : pos) { p.x -= o.x; p.y -= o.y; }
+    return pos;
+}
+
 static bool Valid(int c, int r, int w, int h) {
     return c >= 1 && c <= 4 && r >= 1 && r <= 4 && c * r >= 2 && w % c == 0 && h % r == 0;
 }
@@ -337,27 +344,61 @@ static int SelfTest() {
     chk(L"CellPos(4, 3 cols, 1280x1080) = (1280,1080)", cp.x == 1280 && cp.y == 1080);
     std::ifstream f(kXml, std::ios::binary);
     std::string real((std::istreambuf_iterator<char>(f)), {});
+    size_t rs = real.find("<resolutions>"); // patch to the file's own current values (the tray changes them)
+    auto num = [&](const char* tag, size_t from) { size_t q = real.find(tag, from); return q == std::string::npos ? 0 : atoi(real.c_str() + q + strlen(tag)); };
     auto po = PlaceOthers({0, 0}, {{-1920, 0, 0, 1080}}, 3840);
     chk(L"PlaceOthers: other stays (-1920,0), target (3840,0)", po.size() == 2 && po[0].x == -1920 && po[0].y == 0 && po[1].x == 3840 && po[1].y == 0);
-    chk(L"real vdd_settings.xml unchanged by patch to current values", !real.empty() && PatchVddXml(real, 4, 1920, 1080, 120) == real);
+    auto rb = Rebase({{0, 0}, {1920, 0}}, 1);
+    chk(L"Rebase: second display primary gives (-1920,0) and (0,0)", rb[0].x == -1920 && rb[0].y == 0 && rb[1].x == 0 && rb[1].y == 0);
+    chk(L"real vdd_settings.xml unchanged by patch to current values", !real.empty() && PatchVddXml(real, num("<count>", real.find("<monitors>")), num("<width>", rs), num("<height>", rs), num("<refresh_rate>", rs)) == real);
     return fails ? 1 : 0;
 }
 
 // ---- driver and display configuration ----
-static DEVINST FindVdd() {
+// Finds the driver's device. Returns the open device set (caller destroys it) and fills d, or INVALID_HANDLE_VALUE.
+static HDEVINFO OpenVdd(SP_DEVINFO_DATA& d) {
     HDEVINFO h = SetupDiGetClassDevsW(&GUID_DEVCLASS_DISPLAY, nullptr, nullptr, DIGCF_PRESENT);
-    DEVINST r = 0;
-    SP_DEVINFO_DATA d{sizeof(d)};
-    for (DWORD i = 0; !r && SetupDiEnumDeviceInfo(h, i, &d); i++) {
+    d = {sizeof(d)};
+    for (DWORD i = 0; SetupDiEnumDeviceInfo(h, i, &d); i++) {
         wchar_t buf[1024]{};
         if (!SetupDiGetDeviceRegistryPropertyW(h, &d, SPDRP_HARDWAREID, nullptr, (PBYTE)buf, sizeof(buf) - 2 * sizeof(wchar_t), nullptr)) continue;
-        for (wchar_t* s = buf; *s; s += wcslen(s) + 1) if (!_wcsicmp(s, L"root\\mttvdd")) r = d.DevInst;
+        for (wchar_t* s = buf; *s; s += wcslen(s) + 1) if (!_wcsicmp(s, L"root\\mttvdd")) return h;
     }
     SetupDiDestroyDeviceInfoList(h);
-    return r;
+    return INVALID_HANDLE_VALUE;
 }
 
-static void DisableDriver() { if (DEVINST d = FindVdd()) CM_Disable_DevNode(d, 0); }
+static bool VddDisabled() {
+    SP_DEVINFO_DATA d; HDEVINFO h = OpenVdd(d);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    ULONG st = 0, pb = 0; CM_Get_DevNode_Status(&st, &pb, d.DevInst, 0);
+    SetupDiDestroyDeviceInfoList(h);
+    return (st & DN_HAS_PROBLEM) && pb == CM_PROB_DISABLED;
+}
+
+// state: DICS_ENABLE, DICS_DISABLE or DICS_PROPCHANGE (restart), via the class installer like Device Manager.
+static DWORD g_vddErr; // last VddChange failure: ERROR_NOT_FOUND, ERROR_SUCCESS_REBOOT_REQUIRED or a Win32 code
+static bool VddChange(DWORD state) {
+    SP_DEVINFO_DATA d; HDEVINFO h = OpenVdd(d);
+    if (h == INVALID_HANDLE_VALUE) { g_vddErr = ERROR_NOT_FOUND; return false; }
+    SP_PROPCHANGE_PARAMS p{};
+    p.ClassInstallHeader.cbSize = sizeof(SP_CLASSINSTALL_HEADER); p.ClassInstallHeader.InstallFunction = DIF_PROPERTYCHANGE;
+    p.StateChange = state; p.Scope = DICS_FLAG_GLOBAL; p.HwProfile = 0;
+    bool ok = SetupDiSetClassInstallParamsW(h, &d, &p.ClassInstallHeader, sizeof(p)) && SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, h, &d);
+    g_vddErr = ok ? 0 : GetLastError();
+    if (ok) {
+        SP_DEVINSTALL_PARAMS_W ip{sizeof(ip)};
+        if (SetupDiGetDeviceInstallParamsW(h, &d, &ip) && (ip.Flags & (DI_NEEDREBOOT | DI_NEEDRESTART))) { g_vddErr = ERROR_SUCCESS_REBOOT_REQUIRED; ok = false; }
+    }
+    SetupDiDestroyDeviceInfoList(h);
+    return ok;
+}
+
+static void VddErr(const wchar_t* what) {
+    Err(g_vddErr == ERROR_NOT_FOUND ? L"Virtual Display Driver (root\\mttvdd) not found. See README.md." :
+        g_vddErr == ERROR_SUCCESS_REBOOT_REQUIRED ? L"Windows says a restart is needed to change the virtual display driver." :
+        std::wstring(what) + L" failed, error " + std::to_wstring(g_vddErr));
+}
 
 static std::vector<std::wstring> ListVirt() {
     std::vector<std::wstring> v;
@@ -366,6 +407,30 @@ static std::vector<std::wstring> ListVirt() {
     auto num = [](const std::wstring& s) { return _wtoi(s.c_str() + s.find(L"DISPLAY") + 7); };
     std::sort(v.begin(), v.end(), [&](auto& a, auto& b) { return num(a) < num(b); });
     return v;
+}
+
+// After the driver is disabled: make the saved main display primary again.
+static void TurnOffNow() {
+    if (!VddChange(DICS_DISABLE)) VddErr(L"Disabling the driver");
+    for (int t = 0; t < 40 && !ListVirt().empty(); t++) Sleep(250);
+    wchar_t want[64]{}; GetPrivateProfileStringW(L"restore", L"primary", L"", want, 64, IniPath().c_str());
+    std::vector<std::wstring> names; std::vector<POINT> pos; int pi = -1; bool isPrimary = false;
+    DISPLAY_DEVICEW d{sizeof(d)};
+    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &d, 0); i++) {
+        DEVMODEW dm{}; dm.dmSize = sizeof(dm);
+        if (!(d.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) || !EnumDisplaySettingsW(d.DeviceName, ENUM_CURRENT_SETTINGS, &dm)) continue;
+        if (*want && !wcscmp(d.DeviceName, want)) { pi = (int)names.size(); isPrimary = (d.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0; }
+        names.push_back(d.DeviceName); pos.push_back({dm.dmPosition.x, dm.dmPosition.y});
+    }
+    if (pi < 0 || isPrimary) return;
+    auto np = Rebase(pos, pi);
+    for (size_t k = 0; k < names.size(); k++) {
+        DEVMODEW dm{}; dm.dmSize = sizeof(dm); dm.dmFields = DM_POSITION; dm.dmPosition.x = np[k].x; dm.dmPosition.y = np[k].y;
+        LONG r = ChangeDisplaySettingsExW(names[k].c_str(), &dm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET | ((int)k == pi ? CDS_SET_PRIMARY : 0), nullptr);
+        if (r != DISP_CHANGE_SUCCESSFUL) { Err(names[k] + L": restoring the main display failed, code " + std::to_wstring(r)); return; }
+    }
+    LONG r = ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
+    if (r != DISP_CHANGE_SUCCESSFUL) Err(L"Restoring the main display failed, code " + std::to_wstring(r));
 }
 
 // Active physical (non-virtual) displays, via the display config API.
@@ -414,6 +479,9 @@ static bool Configure() {
         if (!have) { anchor = {dm.dmPosition.x, dm.dmPosition.y}; have = true; }
         else { anchor.x = std::min<long>(anchor.x, dm.dmPosition.x); anchor.y = std::min<long>(anchor.y, dm.dmPosition.y); }
     }
+    if (!have) // coming from normal mode: remember the main display for Turn off
+        for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &vd, 0); i++)
+            if (vd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) WritePrivateProfileStringW(L"restore", L"primary", vd.DeviceName, IniPath().c_str());
     const int n = g_cols * g_rows, cw = best.w / g_cols, ch = best.h / g_rows;
 
     // 2. driver settings
@@ -428,11 +496,13 @@ static bool Configure() {
         if (!f) { Err(std::wstring(L"Cannot write ") + kXml); return false; }
     }
 
-    // 3. driver restart or enable
-    DEVINST dn = FindVdd();
-    if (!dn) { Err(L"Virtual Display Driver (root\\mttvdd) not found. See README.md."); return false; }
-    if (changed) CM_Disable_DevNode(dn, 0);
-    CM_Enable_DevNode(dn, 0);
+    // 3. driver: enabling a disabled device loads the new settings; an enabled one needs a restart if they changed
+    bool dis = VddDisabled();
+    // Disable + enable fully reloads the driver and its settings file (the driver's docs advise this); an in-place restart may not.
+    // Also restart when the running count is wrong (e.g. an earlier restart failed after the file was written).
+    bool restart = !dis && (changed || ListVirt().size() != (size_t)n);
+    if (restart && !VddChange(DICS_DISABLE)) { VddErr(L"Restarting the driver"); return false; }
+    if ((dis || restart) && !VddChange(DICS_ENABLE)) { VddErr(L"Enabling the driver"); return false; }
 
     // 4. wait for exactly n virtual displays
     for (int t = 0; t < 60 && (g_virt = ListVirt()).size() != (size_t)n; t++) Sleep(250);
@@ -716,7 +786,7 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"--list") { AttachConsoleOut(); EnumDisplayMonitors(nullptr, nullptr, EnumMon, 0); PrintMons(); return 0; }
     if (cmd == L"off") {
         if (HWND t = FindWindowW(kTrayCls, nullptr)) PostMessageW(t, WM_APP + 1, 0, 0);
-        else DisableDriver();
+        else TurnOffNow();
         return 0;
     }
     if (cmd == L"--grid") {
@@ -737,7 +807,7 @@ int wmain(int argc, wchar_t** argv) {
         if (s == TurnOff) break;
     }
     ClipCursor(nullptr);
-    DisableDriver();
+    TurnOffNow();
     PostMessageW(g_tray, WM_CLOSE, 0, 0);
     WaitForSingleObject(tray, 3000);
     return 0;
