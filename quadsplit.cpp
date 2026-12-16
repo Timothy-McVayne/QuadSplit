@@ -479,9 +479,10 @@ static bool Configure() {
         if (!have) { anchor = {dm.dmPosition.x, dm.dmPosition.y}; have = true; }
         else { anchor.x = std::min<long>(anchor.x, dm.dmPosition.x); anchor.y = std::min<long>(anchor.y, dm.dmPosition.y); }
     }
-    if (!have) // coming from normal mode: remember the main display for Turn off
-        for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &vd, 0); i++)
-            if (vd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) WritePrivateProfileStringW(L"restore", L"primary", vd.DeviceName, IniPath().c_str());
+    // Remember the main display for Turn off whenever it is a physical one (a virtual primary means we arranged it).
+    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &vd, 0); i++)
+        if ((vd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) && wcscmp(vd.DeviceString, kVddName))
+            WritePrivateProfileStringW(L"restore", L"primary", vd.DeviceName, IniPath().c_str());
     const int n = g_cols * g_rows, cw = best.w / g_cols, ch = best.h / g_rows;
 
     // 2. driver settings
