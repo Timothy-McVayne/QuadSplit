@@ -58,6 +58,12 @@ static RECT ToCell(const RECT& p, int cx, int cy, int cw, int ch) {
     return {x.left - cx, x.top - cy, x.right - cx, x.bottom - cy};
 }
 
+// True when one rect contains the whole w x h frame.
+static bool CoversWhole(const std::vector<RECT>& v, LONG w, LONG h) {
+    for (auto& r : v) if (r.left <= 0 && r.top <= 0 && r.right >= w && r.bottom >= h) return true;
+    return false;
+}
+
 struct Src {
     Mon mon{};
     GraphicsCaptureItem item{nullptr};
@@ -68,7 +74,10 @@ struct Src {
     Direct3D11CaptureFrame frame{nullptr}; // the latest frame, held (not copied) until the next one replaces it
     com_ptr<ID3D11Texture2D> ftex;         // its texture
     DirtyTracker dirty;
-    winrt::Windows::Graphics::SizeInt32 sz{}; // size of ftex
+    bool rar = false;       // session reports ReportAndRender: only the dirty rects of a frame hold valid pixels
+    com_ptr<ID3D11Texture2D> tex; // rar only: persistent full copy, built from the valid rects of each partial frame
+    bool texStale = false;  // the held frame (ftex) is newer than tex
+    winrt::Windows::Graphics::SizeInt32 sz{}; // size of ftex / tex
 };
 
 static std::mutex g_mtx; // guards the immediate context, textures and Src::size
@@ -106,7 +115,10 @@ static void PrintMons() {
                 m.rc.right - m.rc.left, m.rc.bottom - m.rc.top, m.primary ? L"  primary" : L"");
 }
 
-// Does no GPU work: it holds the frame and records what changed.
+// Normal mode does no GPU work: it holds the frame and records what changed.
+// ReportAndRender: pixels outside a frame's dirty rects are stale, so a whole frame is held (zero copies), but a partial
+// one is merged rect by rect into the persistent s.tex. Those copies run on the capture thread with g_ctx under g_mtx,
+// like the original per-frame copy did.
 static void OnFrame(Src& s, Direct3D11CaptureFramePool const& pool) {
     auto frame = pool.TryGetNextFrame();
     if (!frame) return;
@@ -115,17 +127,45 @@ static void OnFrame(Src& s, Direct3D11CaptureFramePool const& pool) {
     com_ptr<ID3D11Texture2D> tex;
     check_hresult(access->GetInterface(guid_of<ID3D11Texture2D>(), tex.put_void()));
     D3D11_TEXTURE2D_DESC d; tex->GetDesc(&d);
-    std::vector<RECT> rects; bool whole = false;
-    try { for (auto const& r : frame.DirtyRegions()) rects.push_back({r.X, r.Y, r.X + r.Width, r.Y + r.Height}); } catch (...) { whole = true; }
+    std::vector<RECT> rects; bool threw = false;
+    try { for (auto const& r : frame.DirtyRegions()) rects.push_back({r.X, r.Y, r.X + r.Width, r.Y + r.Height}); } catch (...) { threw = true; }
+    if (s.rar && !threw && rects.empty()) { frame.Close(); return; } // nothing was rendered into this buffer
+    bool held = true;
     {
         std::lock_guard lk(g_mtx);
-        whole = whole || rects.empty() || !s.ftex || s.sz.Width != (int)d.Width || s.sz.Height != (int)d.Height;
+        const bool sizeChg = s.sz.Width != (int)d.Width || s.sz.Height != (int)d.Height;
+        const bool whole = threw || sizeChg || (s.rar ? (!s.ftex && !s.tex) || CoversWhole(rects, d.Width, d.Height) : rects.empty() || !s.ftex);
         s.sz = {(int)d.Width, (int)d.Height};
-        if (whole) s.dirty.Add({0, 0, (LONG)d.Width, (LONG)d.Height});
-        else for (auto& r : rects) s.dirty.Add(r);
-        if (s.frame) s.frame.Close(); // returns the old buffer to the pool
-        s.frame = frame; s.ftex = tex;
+        if (whole || !s.rar) {
+            if (whole) s.dirty.Add({0, 0, (LONG)d.Width, (LONG)d.Height});
+            else for (auto& r : rects) s.dirty.Add(r);
+            if (s.frame) s.frame.Close(); // returns the old buffer to the pool
+            s.frame = frame; s.ftex = tex;
+            s.texStale = true;
+        } else {
+            D3D11_TEXTURE2D_DESC td{}; if (s.tex) s.tex->GetDesc(&td);
+            if (!s.tex || td.Width != d.Width || td.Height != d.Height) {
+                D3D11_TEXTURE2D_DESC nd = d; nd.BindFlags = 0; nd.MiscFlags = 0; nd.CPUAccessFlags = 0; nd.Usage = D3D11_USAGE_DEFAULT;
+                s.tex = nullptr;
+                check_hresult(g_dev->CreateTexture2D(&nd, nullptr, s.tex.put()));
+                s.texStale = true;
+            }
+            if (s.texStale && s.ftex) g_ctx->CopyResource(s.tex.get(), s.ftex.get());
+            s.texStale = false;
+            for (auto r : rects) { // each rect on its own: the pixels between them are stale
+                r.left = std::max<LONG>(r.left, 0); r.top = std::max<LONG>(r.top, 0);
+                r.right = std::min<LONG>(r.right, d.Width); r.bottom = std::min<LONG>(r.bottom, d.Height);
+                if (IsRectEmpty(&r)) continue;
+                D3D11_BOX box{(UINT)r.left, (UINT)r.top, 0, (UINT)r.right, (UINT)r.bottom, 1};
+                g_ctx->CopySubresourceRegion(s.tex.get(), 0, r.left, r.top, 0, tex.get(), 0, &box);
+                s.dirty.Add(r);
+            }
+            if (s.frame) { s.frame.Close(); s.frame = nullptr; }
+            s.ftex = nullptr;
+            held = false;
+        }
     }
+    if (!held) frame.Close(); // after the copies are queued
     SetEvent(g_dirty);
     // Pool buffers keep the old size until recreated. 3 buffers: we hold one, WGC always has a free one.
     if (cs.Width != s.sz.Width || cs.Height != s.sz.Height)
@@ -447,6 +487,8 @@ static int SelfTest() {
     DirtyTracker dt; const RECT dr{10, 10, 50, 50}; dt.Add(dr);
     RECT t1 = dt.Take(), t2 = dt.Take(), t3 = dt.Take();
     chk(L"DirtyTracker: a change is repainted in the next two draws, then not", EqualRect(&t1, &dr) && EqualRect(&t2, &dr) && IsRectEmpty(&t3));
+    std::vector<RECT> w1{{0, 0, 1920, 1080}}, w2{{0, 0, 1920, 1079}}, w3{{0, 0, 100, 100}, {0, 0, 1920, 1080}};
+    chk(L"CoversWhole: full rect yes, one row short no, any covering rect yes", CoversWhole(w1, 1920, 1080) && !CoversWhole(w2, 1920, 1080) && CoversWhole(w3, 1920, 1080));
     RECT c1 = ToCell({100, 50, 150, 90}, 80, 40, 100, 100), c2 = ToCell({60, 30, 100, 60}, 80, 40, 100, 100), c3 = ToCell({0, 0, 10, 10}, 80, 40, 100, 100);
     chk(L"ToCell: pointer rect to cell-local coords", c1.left == 20 && c1.top == 10 && c1.right == 70 && c1.bottom == 50 &&
         c2.left == 0 && c2.top == 0 && c2.right == 20 && c2.bottom == 20 && IsRectEmpty(&c3));
@@ -847,7 +889,10 @@ static Stop RunCompositor() {
         });
         s.session = s.pool.CreateCaptureSession(s.item);
         s.session.IsCursorCaptureEnabled(false);
-        try { s.session.DirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly); } catch (...) {} // Win11 24H2+; else whole frames
+        // Win11 24H2+; else whole frames. ReportAndRender renders only the dirty rects, which lets games be held without copies.
+        try { s.session.DirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportAndRender); }
+        catch (...) { try { s.session.DirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly); } catch (...) {} }
+        try { s.rar = s.session.DirtyRegionMode() == GraphicsCaptureDirtyRegionMode::ReportAndRender; } catch (...) {}
         try { s.session.IsBorderRequired(false); } catch (...) {} // needs Win11 / borderless-capture access
         // Ask for every frame instead of the default throttled rate (Win11 24H2+).
         try { s.session.MinUpdateInterval(std::chrono::milliseconds(1)); } catch (...) {}
@@ -880,12 +925,13 @@ static Stop RunCompositor() {
         {
             std::lock_guard lk(g_mtx);
             bool covered = true; // back buffers start undefined: clear and repaint everything only if a cell would show garbage
-            for (auto& s : g_src) covered = covered && s.ftex && s.sz.Width >= s.mon.rc.right - s.mon.rc.left && s.sz.Height >= s.mon.rc.bottom - s.mon.rc.top;
+            for (auto& s : g_src) covered = covered && (s.ftex || s.tex) && s.sz.Width >= s.mon.rc.right - s.mon.rc.left && s.sz.Height >= s.mon.rc.bottom - s.mon.rc.top;
             if (!covered) { const float black[4]{}; g_ctx->ClearRenderTargetView(rtv.get(), black); }
             std::vector<RECT> pres; // changed areas for Present1, target coords
             auto add = [&](const RECT& r) { if (!IsRectEmpty(&r)) pres.push_back(r); };
             for (auto& s : g_src) {
-                if (!s.ftex) continue; // no frame yet: keeps its pending dirty
+                ID3D11Texture2D* src = s.ftex ? s.ftex.get() : s.tex.get();
+                if (!src) continue; // no frame yet: keeps its pending dirty
                 const int mw = s.mon.rc.right - s.mon.rc.left, mh = s.mon.rc.bottom - s.mon.rc.top;
                 const RECT clip{0, 0, std::min({(int)s.sz.Width, mw, tw - s.cx}), std::min({(int)s.sz.Height, mh, th - s.cy})};
                 RECT area = s.dirty.Take();
@@ -894,7 +940,7 @@ static Stop RunCompositor() {
                 IntersectRect(&area, &area, &clip);
                 if (IsRectEmpty(&area)) continue;
                 D3D11_BOX box{(UINT)area.left, (UINT)area.top, 0, (UINT)area.right, (UINT)area.bottom, 1};
-                g_ctx->CopySubresourceRegion(bb.get(), 0, (UINT)(s.cx + area.left), (UINT)(s.cy + area.top), 0, s.ftex.get(), 0, &box);
+                g_ctx->CopySubresourceRegion(bb.get(), 0, (UINT)(s.cx + area.left), (UINT)(s.cy + area.top), 0, src, 0, &box);
                 add({s.cx + area.left, s.cy + area.top, s.cx + area.right, s.cy + area.bottom});
             }
             add(g_ptrRect[0]); add(g_ptrRect[1]);
@@ -917,7 +963,7 @@ static Stop RunCompositor() {
     for (auto& s : g_src) s.pool.FrameArrived(s.token);
     while (g_inflight) Sleep(1);
     for (auto& s : g_src) {
-        s.ftex = nullptr;
+        s.ftex = nullptr; s.tex = nullptr;
         if (s.frame) { s.frame.Close(); s.frame = nullptr; } // release held frames before the pools go
         s.session.Close();
         s.pool.Close();
