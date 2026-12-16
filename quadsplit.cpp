@@ -687,6 +687,8 @@ static Stop RunCompositor() {
     RegisterClassW(&wc); // fails harmlessly on re-run
     g_hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, wc.lpszClassName,
         L"QuadSplit", WS_POPUP, t->rc.left, t->rc.top, tw, th, nullptr, nullptr, wc.hInstance, nullptr);
+    // Taskbar thumbnail Peek hides every other window, which would black out the whole grid.
+    BOOL noPeek = TRUE; DwmSetWindowAttribute(g_hwnd, DWMWA_EXCLUDED_FROM_PEEK, &noPeek, sizeof(noPeek));
 
     // Render on the GPU that drives the target monitor (this PC also has an iGPU), else default.
     auto tAd = AdapterFor(t->name);
