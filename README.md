@@ -56,3 +56,7 @@ Needs Visual Studio 2022 or later with the C++ desktop workload and a Windows 11
 - No HDR in split mode.
 - Animated pointers, like the busy spinner, show a single frame.
 - OLED panels: several always-visible taskbars raise burn-in risk. Consider auto-hiding some of them.
+
+## License
+
+MIT. See [LICENSE](LICENSE). The Virtual Display Driver is a separate project under its own MIT license.
