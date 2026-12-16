@@ -11,9 +11,11 @@
 // From d3dkmthk.h (exported by gdi32); declared here because that header needs kernel-mode types.
 extern "C" LONG APIENTRY D3DKMTSetProcessSchedulingPriorityClass(HANDLE process, int priorityClass);
 #include <dxgi1_3.h>
+#include <dxgi1_4.h>
 #include <dwmapi.h>
 #include <shellscalingapi.h>
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Graphics.Capture.h>
 #include <winrt/Windows.Graphics.DirectX.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
@@ -42,6 +44,20 @@ using namespace winrt::Windows::Graphics::DirectX::Direct3D11;
 #define IDC_ARROW_W MAKEINTRESOURCEW(32512)
 struct Mon { HMONITOR h; std::wstring name; RECT rc; RECT work; bool primary; };
 
+// Pending repaint area per swapchain buffer (cell-local pixels; empty = nothing pending).
+// FLIP_SEQUENTIAL buffers keep their contents, so a change must be repainted into both.
+struct DirtyTracker {
+    RECT r[2]{};
+    void Add(const RECT& a) { UnionRect(&r[0], &r[0], &a); UnionRect(&r[1], &r[1], &a); }
+    RECT Take(int b) { RECT t = r[b]; r[b] = {}; return t; }
+};
+// A rect in target coordinates, intersected with the cell at (cx,cy) of size cw x ch, as cell-local coordinates.
+static RECT ToCell(const RECT& p, int cx, int cy, int cw, int ch) {
+    RECT cell{cx, cy, cx + cw, cy + ch}, x;
+    if (!IntersectRect(&x, &p, &cell)) return {};
+    return {x.left - cx, x.top - cy, x.right - cx, x.bottom - cy};
+}
+
 struct Src {
     Mon mon{};
     GraphicsCaptureItem item{nullptr};
@@ -49,8 +65,10 @@ struct Src {
     GraphicsCaptureSession session{nullptr};
     int cx{}, cy{}; // top-left of this source's cell in the target
     winrt::event_token token{};
-    com_ptr<ID3D11Texture2D> tex;
-    winrt::Windows::Graphics::SizeInt32 sz{};
+    Direct3D11CaptureFrame frame{nullptr}; // the latest frame, held (not copied) until the next one replaces it
+    com_ptr<ID3D11Texture2D> ftex;         // its texture
+    DirtyTracker dirty;
+    winrt::Windows::Graphics::SizeInt32 sz{}; // size of ftex
 };
 
 static std::mutex g_mtx; // guards the immediate context, textures and Src::size
@@ -73,6 +91,7 @@ static const wchar_t kTrayCls[] = L"QuadSplitTray";
 static std::vector<Src> g_src;
 static Mon g_target;
 static RECT g_clip;
+static RECT g_ptrRect[2]; // pointer rect last drawn into each swapchain buffer, target coords
 
 static BOOL CALLBACK EnumMon(HMONITOR h, HDC, LPRECT, LPARAM) {
     MONITORINFOEXW mi{}; mi.cbSize = sizeof(mi);
@@ -87,28 +106,30 @@ static void PrintMons() {
                 m.rc.right - m.rc.left, m.rc.bottom - m.rc.top, m.primary ? L"  primary" : L"");
 }
 
+// Does no GPU work: it holds the frame and records what changed.
 static void OnFrame(Src& s, Direct3D11CaptureFramePool const& pool) {
     auto frame = pool.TryGetNextFrame();
     if (!frame) return;
     auto cs = frame.ContentSize();
     auto access = frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
-    com_ptr<ID3D11Texture2D> src;
-    check_hresult(access->GetInterface(guid_of<ID3D11Texture2D>(), src.put_void()));
-    D3D11_TEXTURE2D_DESC d; src->GetDesc(&d);
+    com_ptr<ID3D11Texture2D> tex;
+    check_hresult(access->GetInterface(guid_of<ID3D11Texture2D>(), tex.put_void()));
+    D3D11_TEXTURE2D_DESC d; tex->GetDesc(&d);
+    std::vector<RECT> rects; bool whole = false;
+    try { for (auto const& r : frame.DirtyRegions()) rects.push_back({r.X, r.Y, r.X + r.Width, r.Y + r.Height}); } catch (...) { whole = true; }
     {
         std::lock_guard lk(g_mtx);
-        if (!s.tex || s.sz.Width != (int)d.Width || s.sz.Height != (int)d.Height) {
-            d.BindFlags = 0; d.MiscFlags = 0; d.CPUAccessFlags = 0; d.Usage = D3D11_USAGE_DEFAULT;
-            s.tex = nullptr;
-            check_hresult(g_dev->CreateTexture2D(&d, nullptr, s.tex.put()));
-            s.sz = {(int)d.Width, (int)d.Height};
-        }
-        g_ctx->CopyResource(s.tex.get(), src.get());
+        whole = whole || rects.empty() || !s.ftex || s.sz.Width != (int)d.Width || s.sz.Height != (int)d.Height;
+        s.sz = {(int)d.Width, (int)d.Height};
+        if (whole) s.dirty.Add({0, 0, (LONG)d.Width, (LONG)d.Height});
+        else for (auto& r : rects) s.dirty.Add(r);
+        if (s.frame) s.frame.Close(); // returns the old buffer to the pool
+        s.frame = frame; s.ftex = tex;
     }
     SetEvent(g_dirty);
-    // Pool buffers keep the old size until recreated; do it after the copy so this frame is not lost.
+    // Pool buffers keep the old size until recreated. 3 buffers: we hold one, WGC always has a free one.
     if (cs.Width != s.sz.Width || cs.Height != s.sz.Height)
-        pool.Recreate(g_winrtDev, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, cs);
+        pool.Recreate(g_winrtDev, DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, cs);
 }
 
 // ---- pointer drawing ----
@@ -232,16 +253,16 @@ static bool BuildCursor(HCURSOR hc, CurTex& c) {
 
 static CurTex g_cur;
 
-// Caller holds g_mtx. Draws the pointer into rtv (tw x th).
-static void DrawPointer(ID3D11RenderTargetView* rtv, int tw, int th) {
+// Caller holds g_mtx. Draws the pointer into rtv (tw x th); returns the rect it covers (target coords, empty if none).
+static RECT DrawPointer(ID3D11RenderTargetView* rtv, int tw, int th) {
     CURSORINFO ci{}; ci.cbSize = sizeof(ci);
-    if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING)) return;
-    POINT p; if (!GetPhysicalCursorPos(&p)) return;
+    if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING)) return RECT{};
+    POINT p; if (!GetPhysicalCursorPos(&p)) return RECT{};
     size_t q = 0;
     for (; q < g_src.size(); q++) if (PtInRect(&g_src[q].mon.rc, p)) break;
-    if (q == g_src.size()) return;
+    if (q == g_src.size()) return RECT{};
     if (ci.hCursor != g_cur.hc) BuildCursor(ci.hCursor, g_cur);
-    if (!g_cur.color) return;
+    if (!g_cur.color) return RECT{};
     const RECT& rc = g_src[q].mon.rc;
     // The cursor bitmap is at system DPI (the 4K panel's scale); Windows shows it at each monitor's DPI.
     UINT dx = 0, dy = 0; float k = 1;
@@ -269,6 +290,9 @@ static void DrawPointer(ID3D11RenderTargetView* rtv, int tw, int th) {
         g_ctx->Draw(4, 0);
     }
     ID3D11ShaderResourceView* none = nullptr; g_ctx->PSSetShaderResources(0, 1, &none);
+    RECT pr{std::max(0, (int)floorf(cb[0])), std::max(0, (int)floorf(cb[1])), std::min(tw, (int)ceilf(cb[0] + cb[2])), std::min(th, (int)ceilf(cb[1] + cb[3]))};
+    if (IsRectEmpty(&pr)) pr = {};
+    return pr;
 }
 
 // ---- pure helpers (shared with the self-test) ----
@@ -420,6 +444,12 @@ static int SelfTest() {
     size_t gp = real.find("<friendlyname>", real.find("<gpu>")), gpe = real.find("</friendlyname>", gp);
     std::string gn = gp == std::string::npos || gpe == std::string::npos ? "" : real.substr(gp + 14, gpe - gp - 14);
     auto num = [&](const char* tag, size_t from) { size_t q = real.find(tag, from); return q == std::string::npos ? 0 : atoi(real.c_str() + q + strlen(tag)); };
+    DirtyTracker dt; const RECT dr{10, 10, 50, 50}; dt.Add(dr);
+    RECT t0 = dt.Take(0), t0b = dt.Take(0), t1 = dt.Take(1);
+    chk(L"DirtyTracker: buffer 0 takes and clears only itself, buffer 1 still has it", EqualRect(&t0, &dr) && IsRectEmpty(&t0b) && EqualRect(&t1, &dr));
+    RECT c1 = ToCell({100, 50, 150, 90}, 80, 40, 100, 100), c2 = ToCell({60, 30, 100, 60}, 80, 40, 100, 100), c3 = ToCell({0, 0, 10, 10}, 80, 40, 100, 100);
+    chk(L"ToCell: pointer rect to cell-local coords", c1.left == 20 && c1.top == 10 && c1.right == 70 && c1.bottom == 50 &&
+        c2.left == 0 && c2.top == 0 && c2.right == 20 && c2.bottom == 20 && IsRectEmpty(&c3));
     auto po = PlaceOthers({0, 0}, {{-1920, 0, 0, 1080}}, 3840);
     chk(L"PlaceOthers: other stays (-1920,0), target (3840,0)", po.size() == 2 && po[0].x == -1920 && po[0].y == 0 && po[1].x == 3840 && po[1].y == 0);
     auto rb = Rebase({{0, 0}, {1920, 0}}, 1);
@@ -790,11 +820,11 @@ static Stop RunCompositor() {
     com_ptr<IDXGIFactory2> factory; check_hresult(adapter->GetParent(guid_of<IDXGIFactory2>(), factory.put_void()));
     DXGI_SWAP_CHAIN_DESC1 sd{};
     sd.Width = tw; sd.Height = th; sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; sd.SampleDesc.Count = 1;
-    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.BufferCount = 2; sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.BufferCount = 2; sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL; // buffers keep their contents, so only changes are copied
     sd.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     com_ptr<IDXGISwapChain1> sc1;
     check_hresult(factory->CreateSwapChainForHwnd(g_dev.get(), g_hwnd, &sd, nullptr, nullptr, sc1.put()));
-    auto sc = sc1.as<IDXGISwapChain2>();
+    auto sc = sc1.as<IDXGISwapChain3>();
     check_hresult(sc->SetMaximumFrameLatency(1));
     HANDLE frameWait = sc->GetFrameLatencyWaitableObject();
     com_ptr<ID3D11Texture2D> bb; check_hresult(sc->GetBuffer(0, guid_of<ID3D11Texture2D>(), bb.put_void()));
@@ -804,11 +834,12 @@ static Stop RunCompositor() {
     check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dxgiDev.get(), insp.put()));
     g_winrtDev = insp.as<IDirect3DDevice>();
 
+    g_ptrRect[0] = g_ptrRect[1] = {};
     g_dirty = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     auto interop = get_activation_factory<GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
     for (auto& s : g_src) {
         check_hresult(interop->CreateForMonitor(s.mon.h, guid_of<GraphicsCaptureItem>(), put_abi(s.item)));
-        s.pool = Direct3D11CaptureFramePool::CreateFreeThreaded(g_winrtDev, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, s.item.Size());
+        s.pool = Direct3D11CaptureFramePool::CreateFreeThreaded(g_winrtDev, DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, s.item.Size());
         s.token = s.pool.FrameArrived([&s](Direct3D11CaptureFramePool const& p, winrt::Windows::Foundation::IInspectable const&) {
             g_inflight++;
             struct G { ~G() { g_inflight--; } } g;
@@ -816,6 +847,7 @@ static Stop RunCompositor() {
         });
         s.session = s.pool.CreateCaptureSession(s.item);
         s.session.IsCursorCaptureEnabled(false);
+        try { s.session.DirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly); } catch (...) {} // Win11 24H2+; else whole frames
         try { s.session.IsBorderRequired(false); } catch (...) {} // needs Win11 / borderless-capture access
         // Ask for every frame instead of the default throttled rate (Win11 24H2+).
         try { s.session.MinUpdateInterval(std::chrono::milliseconds(1)); } catch (...) {}
@@ -846,17 +878,31 @@ static Stop RunCompositor() {
         WaitForSingleObject(frameWait, 100); // pace to the display, so the pointer is sampled as late as possible
         {
             std::lock_guard lk(g_mtx);
-            bool covered = true; // flip-discard back buffers start undefined: clear only if a cell would show garbage
-            for (auto& s : g_src) covered = covered && s.tex && s.sz.Width >= s.mon.rc.right - s.mon.rc.left && s.sz.Height >= s.mon.rc.bottom - s.mon.rc.top;
+            const int b = (int)sc->GetCurrentBackBufferIndex();
+            bool covered = true; // back buffers start undefined: clear and repaint everything only if a cell would show garbage
+            for (auto& s : g_src) covered = covered && s.ftex && s.sz.Width >= s.mon.rc.right - s.mon.rc.left && s.sz.Height >= s.mon.rc.bottom - s.mon.rc.top;
             if (!covered) { const float black[4]{}; g_ctx->ClearRenderTargetView(rtv.get(), black); }
+            std::vector<RECT> pres; // changed areas for Present1, target coords
+            auto add = [&](const RECT& r) { if (!IsRectEmpty(&r)) pres.push_back(r); };
             for (auto& s : g_src) {
-                if (!s.tex) continue;
-                D3D11_BOX box{0, 0, 0, (UINT)std::min({(int)s.sz.Width, (int)(s.mon.rc.right - s.mon.rc.left), tw - s.cx}),
-                              (UINT)std::min({(int)s.sz.Height, (int)(s.mon.rc.bottom - s.mon.rc.top), th - s.cy}), 1};
-                g_ctx->CopySubresourceRegion(bb.get(), 0, (UINT)s.cx, (UINT)s.cy, 0, s.tex.get(), 0, &box);
+                if (!s.ftex) continue; // no frame yet: keeps its pending dirty
+                const int mw = s.mon.rc.right - s.mon.rc.left, mh = s.mon.rc.bottom - s.mon.rc.top;
+                const RECT clip{0, 0, std::min({(int)s.sz.Width, mw, tw - s.cx}), std::min({(int)s.sz.Height, mh, th - s.cy})};
+                RECT area = s.dirty.Take(b);
+                if (!covered) area = clip;
+                else { RECT pc = ToCell(g_ptrRect[b], s.cx, s.cy, mw, mh); UnionRect(&area, &area, &pc); } // erase the old pointer in this buffer
+                IntersectRect(&area, &area, &clip);
+                if (IsRectEmpty(&area)) continue;
+                D3D11_BOX box{(UINT)area.left, (UINT)area.top, 0, (UINT)area.right, (UINT)area.bottom, 1};
+                g_ctx->CopySubresourceRegion(bb.get(), 0, (UINT)(s.cx + area.left), (UINT)(s.cy + area.top), 0, s.ftex.get(), 0, &box);
+                add({s.cx + area.left, s.cy + area.top, s.cx + area.right, s.cy + area.bottom});
             }
-            DrawPointer(rtv.get(), tw, th);
-            sc->Present(1, 0);
+            add(g_ptrRect[b]); add(g_ptrRect[1 - b]); // where the pointer was in this buffer and in the last presented one
+            RECT pr = DrawPointer(rtv.get(), tw, th);
+            add(pr); g_ptrRect[b] = pr;
+            DXGI_PRESENT_PARAMETERS pp{};
+            if (covered && !pres.empty()) { pp.DirtyRectsCount = (UINT)pres.size(); pp.pDirtyRects = pres.data(); } // else present in full
+            sc->Present1(1, 0, &pp);
         }
         pointerState(lastPos, lastCur, lastShow);
     }
@@ -865,12 +911,14 @@ static Stop RunCompositor() {
 
     // teardown, complete enough to run Configure + compositor again in this process
     ClipCursor(nullptr);
+    for (auto& s : g_src) s.pool.FrameArrived(s.token);
+    while (g_inflight) Sleep(1);
     for (auto& s : g_src) {
-        s.pool.FrameArrived(s.token);
+        s.ftex = nullptr;
+        if (s.frame) { s.frame.Close(); s.frame = nullptr; } // release held frames before the pools go
         s.session.Close();
         s.pool.Close();
     }
-    while (g_inflight) Sleep(1);
     g_src.clear();
     rtv = nullptr; bb = nullptr; sc = nullptr; sc1 = nullptr;
     g_ctx->ClearState(); g_ctx->Flush();
