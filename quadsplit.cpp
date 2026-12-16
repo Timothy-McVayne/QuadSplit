@@ -2,7 +2,7 @@
 // vdd_settings.xml, enable/restart, arrangement), then captures the virtual monitors with Windows
 // Graphics Capture and draws them 1:1 as a cols x rows grid in a fullscreen topmost window on the
 // physical monitor. Draws the mouse pointer itself (capture has no cursor).
-// Usage: QuadSplit.exe [on | off | --grid CxR | --list | --selftest]
+// Usage: QuadSplit.exe [on | off | --grid CxR | --install-driver | --uninstall-driver | --list | --selftest]
 // Exit: tray menu, Ctrl+Alt+Q, or "QuadSplit.exe off".
 #define NOMINMAX
 #include <windows.h>
@@ -27,6 +27,7 @@
 #include <vector>
 #include <setupapi.h>
 #include <cfgmgr32.h>
+#include <newdev.h>
 #include <shellapi.h>
 #include <initguid.h>
 #include <devguid.h>
@@ -290,10 +291,14 @@ static bool Valid(int c, int r, int w, int h) {
 
 POINT CellPos(int i, int cols, int cw, int ch) { return {(i % cols) * cw, (i / cols) * ch}; }
 
-std::string PatchVddXml(std::string x, int count, int w, int h, int hz) {
+std::string PatchVddXml(std::string x, int count, int w, int h, int hz, const std::string& gpu) {
     const std::string nl = x.find("\r\n") != std::string::npos ? "\r\n" : "\n";
     size_t c = x.find("<count>", x.find("<monitors>")), ce = x.find("</count>", c);
     if (c != std::string::npos && ce != std::string::npos) x.replace(c + 7, ce - c - 7, std::to_string(count));
+    if (!gpu.empty()) {
+        size_t g = x.find("<friendlyname>", x.find("<gpu>")), ge = x.find("</friendlyname>", g);
+        if (g != std::string::npos && ge != std::string::npos) x.replace(g + 14, ge - g - 14, gpu); // shortcut: no XML escaping, GPU names have no & < >
+    }
     size_t a = x.find("<resolutions>"), b = x.find("</resolutions>", a);
     if (a != std::string::npos && b != std::string::npos)
         x.replace(a, b + 14 - a, "<resolutions>" + nl + "        <resolution>" + nl +
@@ -304,10 +309,11 @@ std::string PatchVddXml(std::string x, int count, int w, int h, int hz) {
     return x;
 }
 
-static std::wstring IniPath() {
+static std::wstring ExeDir() {
     wchar_t p[MAX_PATH]{}; GetModuleFileNameW(nullptr, p, MAX_PATH);
-    std::wstring s = p; return s.substr(0, s.find_last_of(L'\\') + 1) + L"QuadSplit.ini";
+    std::wstring s = p; return s.substr(0, s.find_last_of(L'\\') + 1);
 }
+static std::wstring IniPath() { return ExeDir() + L"QuadSplit.ini"; }
 static void LoadLayout() {
     int c = GetPrivateProfileIntW(L"layout", L"cols", 2, IniPath().c_str()), r = GetPrivateProfileIntW(L"layout", L"rows", 2, IniPath().c_str());
     if (!Valid(c, r, 0, 0)) c = r = 2;
@@ -331,26 +337,28 @@ static int SelfTest() {
     struct { const wchar_t* n; LPCWSTR id; } cs[] = {{L"IDC_ARROW cursor", IDC_ARROW_W}, {L"IDC_IBEAM cursor", IDC_IBEAM_W}};
     for (auto& c : cs) { CurTex t; chk(c.n, BuildCursor(LoadCursorW(nullptr, c.id), t)); }
 
-    const std::string sample = "<monitors><count>4</count></monitors><resolutions>"
+    const std::string sample = "<gpu><friendlyname>old</friendlyname></gpu><monitors><count>4</count></monitors><resolutions>"
         "<resolution><width>1</width><height>2</height><refresh_rate>3</refresh_rate></resolution>"
         "<resolution><width>4</width><height>5</height><refresh_rate>6</refresh_rate></resolution>"
         "<resolution><width>7</width><height>8</height><refresh_rate>9</refresh_rate></resolution></resolutions>";
-    std::string p1 = PatchVddXml(sample, 6, 1280, 1080, 120);
-    chk(L"PatchVddXml count 6, one 1280x1080@120", p1.find("<count>6</count>") != std::string::npos && count(p1, "<resolution>") == 1 &&
+    std::string p1 = PatchVddXml(sample, 6, 1280, 1080, 120, "GPU One");
+    chk(L"PatchVddXml count 6, one 1280x1080@120", p1.find("<count>6</count>") != std::string::npos && p1.find("<friendlyname>GPU One</friendlyname>") != std::string::npos && count(p1, "<resolution>") == 1 &&
         p1.find("<width>1280</width>") != std::string::npos && p1.find("<height>1080</height>") != std::string::npos &&
         p1.find("<refresh_rate>120</refresh_rate>") != std::string::npos);
-    chk(L"PatchVddXml idempotent", PatchVddXml(p1, 6, 1280, 1080, 120) == p1);
+    chk(L"PatchVddXml idempotent", PatchVddXml(p1, 6, 1280, 1080, 120, "GPU One") == p1);
     POINT cp = CellPos(4, 3, 1280, 1080);
     chk(L"CellPos(4, 3 cols, 1280x1080) = (1280,1080)", cp.x == 1280 && cp.y == 1080);
     std::ifstream f(kXml, std::ios::binary);
     std::string real((std::istreambuf_iterator<char>(f)), {});
     size_t rs = real.find("<resolutions>"); // patch to the file's own current values (the tray changes them)
+    size_t gp = real.find("<friendlyname>", real.find("<gpu>")), gpe = real.find("</friendlyname>", gp);
+    std::string gn = gp == std::string::npos || gpe == std::string::npos ? "" : real.substr(gp + 14, gpe - gp - 14);
     auto num = [&](const char* tag, size_t from) { size_t q = real.find(tag, from); return q == std::string::npos ? 0 : atoi(real.c_str() + q + strlen(tag)); };
     auto po = PlaceOthers({0, 0}, {{-1920, 0, 0, 1080}}, 3840);
     chk(L"PlaceOthers: other stays (-1920,0), target (3840,0)", po.size() == 2 && po[0].x == -1920 && po[0].y == 0 && po[1].x == 3840 && po[1].y == 0);
     auto rb = Rebase({{0, 0}, {1920, 0}}, 1);
     chk(L"Rebase: second display primary gives (-1920,0) and (0,0)", rb[0].x == -1920 && rb[0].y == 0 && rb[1].x == 0 && rb[1].y == 0);
-    chk(L"real vdd_settings.xml unchanged by patch to current values", !real.empty() && PatchVddXml(real, num("<count>", real.find("<monitors>")), num("<width>", rs), num("<height>", rs), num("<refresh_rate>", rs)) == real);
+    chk(L"real vdd_settings.xml unchanged by patch to current values", !real.empty() && PatchVddXml(real, num("<count>", real.find("<monitors>")), num("<width>", rs), num("<height>", rs), num("<refresh_rate>", rs), gn) == real);
     return fails ? 1 : 0;
 }
 
@@ -395,7 +403,7 @@ static bool VddChange(DWORD state) {
 }
 
 static void VddErr(const wchar_t* what) {
-    Err(g_vddErr == ERROR_NOT_FOUND ? L"Virtual Display Driver (root\\mttvdd) not found. See README.md." :
+    Err(g_vddErr == ERROR_NOT_FOUND ? L"Virtual Display Driver (root\\mttvdd) not found. Run QuadSplit.exe --install-driver." :
         g_vddErr == ERROR_SUCCESS_REBOOT_REQUIRED ? L"Windows says a restart is needed to change the virtual display driver." :
         std::wstring(what) + L" failed, error " + std::to_wstring(g_vddErr));
 }
@@ -453,6 +461,80 @@ static std::vector<Phys> ListPhys() {
     return v;
 }
 
+// The GPU that drives the monitor with this GDI name, or null.
+static com_ptr<IDXGIAdapter1> AdapterFor(const std::wstring& gdi) {
+    com_ptr<IDXGIFactory1> f; check_hresult(CreateDXGIFactory1(guid_of<IDXGIFactory1>(), f.put_void()));
+    for (UINT a = 0;; a++) {
+        com_ptr<IDXGIAdapter1> ad; if (f->EnumAdapters1(a, ad.put()) == DXGI_ERROR_NOT_FOUND) return nullptr;
+        for (UINT o = 0;; o++) {
+            com_ptr<IDXGIOutput> out; if (ad->EnumOutputs(o, out.put()) == DXGI_ERROR_NOT_FOUND) break;
+            DXGI_OUTPUT_DESC od; out->GetDesc(&od);
+            if (gdi == od.DeviceName) return ad;
+        }
+    }
+}
+
+static bool VddInstalled() {
+    SP_DEVINFO_DATA d; HDEVINFO h = OpenVdd(d);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    SetupDiDestroyDeviceInfoList(h);
+    return true;
+}
+
+// Devcon-style install of the bundled driver in <exe dir>\driver.
+static bool InstallDriver() {
+    const std::wstring inf = ExeDir() + L"driver\\MttVDD.inf";
+    if (GetFileAttributesW(inf.c_str()) == INVALID_FILE_ATTRIBUTES) { Err(L"The driver folder is missing next to QuadSplit.exe (driver\\MttVDD.inf)."); return false; }
+    if (GetFileAttributesW(kXml) == INVALID_FILE_ATTRIBUTES) { // the driver reads this when it starts
+        CreateDirectoryW(L"C:\\VirtualDisplayDriver", nullptr);
+        if (!CopyFileW((ExeDir() + L"driver\\vdd_settings.xml").c_str(), kXml, TRUE)) { Err(L"Cannot copy driver\\vdd_settings.xml, error " + std::to_wstring(GetLastError())); return false; }
+    }
+    HDEVINFO h = INVALID_HANDLE_VALUE; SP_DEVINFO_DATA d{sizeof(d)}; bool created = false;
+    auto fail = [&](const wchar_t* what) {
+        DWORD e = GetLastError();
+        if (created) SetupDiCallClassInstaller(DIF_REMOVE, h, &d); // leave no half-installed device
+        if (h != INVALID_HANDLE_VALUE) SetupDiDestroyDeviceInfoList(h);
+        Err(std::wstring(what) + L" failed, error " + std::to_wstring(e));
+        return false;
+    };
+    if (!VddInstalled()) {
+        GUID g; wchar_t cls[MAX_CLASS_NAME_LEN]{};
+        if (!SetupDiGetINFClassW(inf.c_str(), &g, cls, MAX_CLASS_NAME_LEN, nullptr)) return fail(L"Reading the driver INF");
+        h = SetupDiCreateDeviceInfoList(&g, nullptr);
+        if (h == INVALID_HANDLE_VALUE || !SetupDiCreateDeviceInfoW(h, cls, &g, nullptr, nullptr, DICD_GENERATE_ID, &d)) return fail(L"Creating the device");
+        if (!SetupDiSetDeviceRegistryPropertyW(h, &d, SPDRP_HARDWAREID, (const BYTE*)L"Root\\MttVDD\0", sizeof(L"Root\\MttVDD\0"))) return fail(L"Setting the hardware id");
+        if (!SetupDiCallClassInstaller(DIF_REGISTERDEVICE, h, &d)) return fail(L"Registering the device");
+        created = true;
+    }
+    BOOL reboot = FALSE;
+    if (!UpdateDriverForPlugAndPlayDevicesW(nullptr, L"Root\\MttVDD", inf.c_str(), INSTALLFLAG_FORCE, &reboot)) return fail(L"Installing the driver");
+    if (h != INVALID_HANDLE_VALUE) SetupDiDestroyDeviceInfoList(h);
+    if (reboot) { Err(L"Windows says a restart is needed to change the virtual display driver."); return false; }
+    return true;
+}
+
+static void UninstallDriver() {
+    if (HWND t = FindWindowW(kTrayCls, nullptr)) { // quad mode off first
+        PostMessageW(t, WM_APP + 1, 0, 0);
+        for (int i = 0; i < 40 && IsWindow(t); i++) Sleep(250);
+    }
+    std::wstring res; int removed = 0;
+    SP_DEVINFO_DATA d;
+    for (HDEVINFO h; (h = OpenVdd(d)) != INVALID_HANDLE_VALUE;) {
+        bool ok = SetupDiCallClassInstaller(DIF_REMOVE, h, &d); DWORD e = GetLastError();
+        SetupDiDestroyDeviceInfoList(h);
+        if (!ok) { res += L"Removing the device failed, error " + std::to_wstring(e) + L". "; break; }
+        removed++;
+    }
+    res += std::to_wstring(removed) + L" device(s) removed. ";
+    const std::wstring inf = ExeDir() + L"driver\\MttVDD.inf";
+    BOOL reboot = FALSE;
+    if (GetFileAttributesW(inf.c_str()) == INVALID_FILE_ATTRIBUTES) res += L"driver\\MttVDD.inf is missing, so the driver package was not removed.";
+    else if (DiUninstallDriverW(nullptr, inf.c_str(), 0, &reboot)) res += reboot ? L"Driver package removed. A restart is needed." : L"Driver package removed.";
+    else res += L"Removing the driver package failed, error " + std::to_wstring(GetLastError()) + L".";
+    MessageBoxW(nullptr, res.c_str(), L"QuadSplit", MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
+}
+
 // Returns false after showing an error.
 static bool Configure() {
     LoadLayout();
@@ -488,8 +570,13 @@ static bool Configure() {
     // 2. driver settings
     std::string xml;
     { std::ifstream f(kXml, std::ios::binary); xml.assign(std::istreambuf_iterator<char>(f), {}); }
-    if (xml.empty()) { Err(std::wstring(L"Cannot read ") + kXml + L". See README.md."); return false; }
-    std::string patched = PatchVddXml(xml, n, cw, ch, best.hz);
+    if (xml.empty()) { Err(std::wstring(L"Cannot read ") + kXml + L". Run QuadSplit.exe --install-driver."); return false; }
+    std::string gpu; // the GPU that drives the target monitor
+    if (auto ad = AdapterFor(best.name)) {
+        DXGI_ADAPTER_DESC1 dsc{}; ad->GetDesc1(&dsc);
+        char b[256]{}; WideCharToMultiByte(CP_UTF8, 0, dsc.Description, -1, b, sizeof(b), nullptr, nullptr); gpu = b;
+    }
+    std::string patched = PatchVddXml(xml, n, cw, ch, best.hz, gpu);
     bool changed = patched != xml;
     if (changed) {
         std::ofstream f(kXml, std::ios::binary | std::ios::trunc);
@@ -602,16 +689,7 @@ static Stop RunCompositor() {
         L"QuadSplit", WS_POPUP, t->rc.left, t->rc.top, tw, th, nullptr, nullptr, wc.hInstance, nullptr);
 
     // Render on the GPU that drives the target monitor (this PC also has an iGPU), else default.
-    com_ptr<IDXGIFactory1> f1; check_hresult(CreateDXGIFactory1(guid_of<IDXGIFactory1>(), f1.put_void()));
-    com_ptr<IDXGIAdapter1> tAd;
-    for (UINT a = 0; !tAd; a++) {
-        com_ptr<IDXGIAdapter1> ad; if (f1->EnumAdapters1(a, ad.put()) == DXGI_ERROR_NOT_FOUND) break;
-        for (UINT o = 0;; o++) {
-            com_ptr<IDXGIOutput> out; if (ad->EnumOutputs(o, out.put()) == DXGI_ERROR_NOT_FOUND) break;
-            DXGI_OUTPUT_DESC od; out->GetDesc(&od);
-            if (od.Monitor == t->h) { tAd = ad; break; }
-        }
-    }
+    auto tAd = AdapterFor(t->name);
     check_hresult(D3D11CreateDevice(tAd.get(), tAd ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
         nullptr, 0, D3D11_SDK_VERSION, g_dev.put(), nullptr, g_ctx.put()));
     auto dxgiDev = g_dev.as<IDXGIDevice>();
@@ -786,6 +864,12 @@ int wmain(int argc, wchar_t** argv) {
 
     if (cmd == L"--selftest") { AttachConsoleOut(); return SelfTest(); }
     if (cmd == L"--list") { AttachConsoleOut(); EnumDisplayMonitors(nullptr, nullptr, EnumMon, 0); PrintMons(); return 0; }
+    if (cmd == L"--install-driver") {
+        if (!InstallDriver()) return 1;
+        MessageBoxW(nullptr, L"Virtual Display Driver installed.", L"QuadSplit", MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
+        return 0;
+    }
+    if (cmd == L"--uninstall-driver") { UninstallDriver(); return 0; }
     if (cmd == L"off") {
         if (HWND t = FindWindowW(kTrayCls, nullptr)) PostMessageW(t, WM_APP + 1, 0, 0);
         else TurnOffNow();
@@ -795,11 +879,13 @@ int wmain(int argc, wchar_t** argv) {
         int c = 0, r = 0;
         if (argc < 3 || swscanf_s(argv[2], L"%dx%d", &c, &r) != 2 || !Valid(c, r, 0, 0)) { Err(L"Usage: QuadSplit.exe --grid AxD, A screens across by D down (1 to 4 each, at least 2 screens)"); return 1; }
         SaveLayout(c, r);
-    } else if (cmd != L"on") { Err(L"Usage: QuadSplit.exe [on | off | --grid CxR | --list | --selftest]"); return 1; }
+    } else if (cmd != L"on") { Err(L"Usage: QuadSplit.exe [on | off | --grid CxR | --install-driver | --uninstall-driver | --list | --selftest]"); return 1; }
 
     CreateMutexW(nullptr, FALSE, L"QuadSplit.SingleInstance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
 
+    if (!VddInstalled() && (MessageBoxW(nullptr, L"The Virtual Display Driver is not installed. QuadSplit includes it (by VirtualDrivers, MIT license). Install it now?",
+            L"QuadSplit", MB_YESNO | MB_ICONQUESTION | MB_TOPMOST) != IDYES || !InstallDriver())) return 0;
     LoadLayout(); // for the first tray tooltip
     HANDLE tray = CreateThread(nullptr, 0, TrayThread, nullptr, 0, nullptr);
     for (;;) {

@@ -1,4 +1,4 @@
-﻿# QuadSplit
+# QuadSplit
 
 Split one big monitor into several real virtual monitors on Windows 11. A 4K 48" screen becomes four 1080p 24" screens, and Windows treats each one as its own monitor. Maximize, snapping, per-monitor taskbars, fullscreen video and presentations all work per section, not just per window zone.
 
@@ -19,13 +19,15 @@ Tools like FancyZones or DisplayFusion monitor splitting only divide the screen 
 
 ## Install
 
-1. Download the driver-only zip from the [Virtual Display Driver releases](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) (for example `VirtualDisplayDriver-x64.Driver.Only.zip`) and extract it.
-2. Create `C:\VirtualDisplayDriver\` and copy the zip's `vdd_settings.xml` into it. QuadSplit edits this file for you later. If you have more than one GPU, set `<gpu><friendlyname>` in it to the GPU that drives your monitor.
-3. Install the driver: Device Manager > Action > Add legacy hardware > Next > "Install the hardware that I manually select" > Display adapters > Have Disk > pick `MttVDD.inf` > "Virtual Display Driver".
-4. Build QuadSplit (see below), or use a release build if one is published.
+1. Download `QuadSplit-<version>.zip` from this repository's [Releases](../../releases) page and extract it anywhere, for example `C:\Tools\QuadSplit`.
+2. Run `QuadSplit.exe` and approve the admin prompt.
+3. The first time, QuadSplit offers to install the bundled Virtual Display Driver. Say yes. It also picks the right GPU on PCs with more than one.
 
-Install drivers at the PC itself, not over Remote Desktop. Adding monitors can disrupt a remote session.
+That's it. Windows may warn that the app is from an unknown publisher, because QuadSplit is not code-signed. The bundled driver itself is signed.
 
+Install at the PC itself, not over Remote Desktop. Adding monitors can disrupt a remote session.
+
+To remove everything: choose Turn off, then run `QuadSplit.exe --uninstall-driver` and delete the folder.
 ## Use
 
 Run `QuadSplit.exe`. It turns on the virtual monitors, arranges them, and adds a tray icon near the clock. The tray menu has:
@@ -42,12 +44,20 @@ Command line options:
 - `QuadSplit.exe off` turns off a running instance.
 - `QuadSplit.exe --list` lists monitors.
 - `QuadSplit.exe --selftest` checks the drawing setup and layout math without changing anything.
+- `QuadSplit.exe --install-driver` and `--uninstall-driver` install or remove the bundled driver.
 
 Windows picks a scale (100%, 125%...) for each virtual monitor by itself. Set it once in Settings > Display and Windows remembers it.
 
-## Build
+## Build (developers only)
 
-Needs Visual Studio 2022 or later with the C++ desktop workload and a Windows 11 SDK. Run `build.cmd`. If your Visual Studio is installed elsewhere, edit the `vcvars64.bat` path in it.
+Needs Visual Studio 2022 or later with the C++ desktop workload and a Windows 11 SDK. `build.cmd` builds `QuadSplit.exe`. `package.ps1` builds it and makes the release zip, downloading the pinned driver release and checking its hash and signature.
+
+To publish a release, push a version tag. GitHub Actions builds and uploads the zip:
+
+```
+git tag v1.0.0
+git push origin v1.0.0
+```
 
 ## Limits
 
@@ -59,4 +69,4 @@ Needs Visual Studio 2022 or later with the C++ desktop workload and a Windows 11
 
 ## License
 
-MIT. See [LICENSE](LICENSE). The Virtual Display Driver is a separate project under its own MIT license.
+MIT. See [LICENSE](LICENSE). Release zips bundle the [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver), a separate project under its own MIT license (included as `driver\LICENSE.txt`).

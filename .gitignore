@@ -5,3 +5,5 @@
 *.ilk
 # Per-user settings written by the app
 QuadSplit.ini
+# Release packaging output
+dist/

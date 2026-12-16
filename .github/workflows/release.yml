@@ -1,0 +1,25 @@
+# Push a tag like v1.0.0 to build QuadSplit and publish a release zip with the driver bundled.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and package
+        shell: pwsh
+        run: ./package.ps1 -Version $env:GITHUB_REF_NAME
+
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME "dist/QuadSplit-$env:GITHUB_REF_NAME.zip" --title "QuadSplit $env:GITHUB_REF_NAME" --generate-notes
