@@ -1,0 +1,744 @@
+// QuadSplit: one tray program. Configures the Virtual Display Driver (monitor count and size in
+// vdd_settings.xml, enable/restart, arrangement), then captures the virtual monitors with Windows
+// Graphics Capture and draws them 1:1 as a cols x rows grid in a fullscreen topmost window on the
+// physical monitor. Draws the mouse pointer itself (capture has no cursor).
+// Usage: QuadSplit.exe [on | off | --grid CxR | --list | --selftest]
+// Exit: tray menu, Ctrl+Alt+Q, or "QuadSplit.exe off".
+#define NOMINMAX
+#include <windows.h>
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <dxgi1_3.h>
+#include <dwmapi.h>
+#include <shellscalingapi.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Graphics.Capture.h>
+#include <winrt/Windows.Graphics.DirectX.h>
+#include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
+#include <windows.graphics.capture.interop.h>
+#include <windows.graphics.directx.direct3d11.interop.h>
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <fstream>
+#include <iterator>
+#include <mutex>
+#include <string>
+#include <vector>
+#include <setupapi.h>
+#include <cfgmgr32.h>
+#include <shellapi.h>
+#include <initguid.h>
+#include <devguid.h>
+
+using namespace winrt;
+using namespace winrt::Windows::Graphics::Capture;
+using namespace winrt::Windows::Graphics::DirectX;
+using namespace winrt::Windows::Graphics::DirectX::Direct3D11;
+
+#define IDC_ARROW_W MAKEINTRESOURCEW(32512)
+struct Mon { HMONITOR h; std::wstring name; RECT rc; RECT work; bool primary; };
+
+struct Src {
+    Mon mon{};
+    GraphicsCaptureItem item{nullptr};
+    Direct3D11CaptureFramePool pool{nullptr};
+    GraphicsCaptureSession session{nullptr};
+    int cx{}, cy{}; // top-left of this source's cell in the target
+    winrt::event_token token{};
+    com_ptr<ID3D11Texture2D> tex;
+    winrt::Windows::Graphics::SizeInt32 sz{};
+};
+
+static std::mutex g_mtx; // guards the immediate context, textures and Src::size
+static com_ptr<ID3D11Device> g_dev;
+static com_ptr<ID3D11DeviceContext> g_ctx;
+static IDirect3DDevice g_winrtDev{nullptr};
+static HWND g_hwnd;
+static std::vector<Mon> g_mons;
+enum Stop { Relayout = 1, TurnOff = 2 };
+static std::atomic<int> g_req; // set by the tray thread, polled by the compositor
+static int g_cols = 2, g_rows = 2;
+struct Phys { std::wstring name; int w = 0, h = 0, hz = 0; std::wstring path, fname; POINT pos{}; };
+static std::wstring g_targetPath; // saved monitorDevicePath, empty = largest
+static std::atomic<int> g_inflight; // FrameArrived handlers currently running
+static Phys g_phys;
+static std::vector<std::wstring> g_virt; // virtual display names, sorted by display number
+static const wchar_t kVddName[] = L"Virtual Display Driver";
+static const wchar_t kXml[] = L"C:\\VirtualDisplayDriver\\vdd_settings.xml";
+static const wchar_t kTrayCls[] = L"QuadSplitTray";
+static std::vector<Src> g_src;
+static Mon g_target;
+static RECT g_clip;
+
+static BOOL CALLBACK EnumMon(HMONITOR h, HDC, LPRECT, LPARAM) {
+    MONITORINFOEXW mi{}; mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(h, &mi);
+    g_mons.push_back({h, mi.szDevice, mi.rcMonitor, mi.rcWork, (mi.dwFlags & MONITORINFOF_PRIMARY) != 0});
+    return TRUE;
+}
+
+static void PrintMons() {
+    for (auto& m : g_mons)
+        wprintf(L"%s  (%ld,%ld)-(%ld,%ld)  %ldx%ld%s\n", m.name.c_str(), m.rc.left, m.rc.top, m.rc.right, m.rc.bottom,
+                m.rc.right - m.rc.left, m.rc.bottom - m.rc.top, m.primary ? L"  primary" : L"");
+}
+
+static void OnFrame(Src& s, Direct3D11CaptureFramePool const& pool) {
+    auto frame = pool.TryGetNextFrame();
+    if (!frame) return;
+    auto cs = frame.ContentSize();
+    auto access = frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+    com_ptr<ID3D11Texture2D> src;
+    check_hresult(access->GetInterface(guid_of<ID3D11Texture2D>(), src.put_void()));
+    D3D11_TEXTURE2D_DESC d; src->GetDesc(&d);
+    {
+        std::lock_guard lk(g_mtx);
+        if (!s.tex || s.sz.Width != (int)d.Width || s.sz.Height != (int)d.Height) {
+            d.BindFlags = 0; d.MiscFlags = 0; d.CPUAccessFlags = 0; d.Usage = D3D11_USAGE_DEFAULT;
+            s.tex = nullptr;
+            check_hresult(g_dev->CreateTexture2D(&d, nullptr, s.tex.put()));
+            s.sz = {(int)d.Width, (int)d.Height};
+        }
+        g_ctx->CopyResource(s.tex.get(), src.get());
+    }
+    // Pool buffers keep the old size until recreated; do it after the copy so this frame is not lost.
+    if (cs.Width != s.sz.Width || cs.Height != s.sz.Height)
+        pool.Recreate(g_winrtDev, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, cs);
+}
+
+// ---- pointer drawing ----
+#define IDC_IBEAM_W MAKEINTRESOURCEW(32513)
+static const char kShader[] = R"(
+cbuffer C : register(b0) { float4 rect; float2 target; float2 pad; };
+Texture2D t : register(t0);
+SamplerState s : register(s0);
+struct V { float4 p : SV_Position; float2 uv : TEXCOORD0; };
+V vs(uint id : SV_VertexID) {
+    V o; o.uv = float2(id & 1, id >> 1);
+    float2 px = rect.xy + o.uv * rect.zw;
+    o.p = float4(px.x / target.x * 2 - 1, 1 - px.y / target.y * 2, 0, 1);
+    return o;
+}
+float4 ps(V i) : SV_Target { return t.Sample(s, i.uv); }
+)";
+
+static com_ptr<ID3D11VertexShader> g_vs;
+static com_ptr<ID3D11PixelShader> g_ps;
+static com_ptr<ID3D11Buffer> g_cb;
+static com_ptr<ID3D11SamplerState> g_samp;
+static com_ptr<ID3D11BlendState> g_blendColor, g_blendInvert;
+
+static com_ptr<ID3DBlob> Compile(const char* entry, const char* target) {
+    com_ptr<ID3DBlob> code, err;
+    HRESULT hr = D3DCompile(kShader, sizeof(kShader) - 1, nullptr, nullptr, nullptr, entry, target, 0, 0, code.put(), err.put());
+    if (FAILED(hr)) {
+        if (err) fprintf(stderr, "shader error: %s\n", (const char*)err->GetBufferPointer());
+        check_hresult(hr);
+    }
+    return code;
+}
+
+static void InitGfx() {
+    auto vb = Compile("vs", "vs_5_0"), pb = Compile("ps", "ps_5_0");
+    check_hresult(g_dev->CreateVertexShader(vb->GetBufferPointer(), vb->GetBufferSize(), nullptr, g_vs.put()));
+    check_hresult(g_dev->CreatePixelShader(pb->GetBufferPointer(), pb->GetBufferSize(), nullptr, g_ps.put()));
+    D3D11_BUFFER_DESC bd{32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER};
+    check_hresult(g_dev->CreateBuffer(&bd, nullptr, g_cb.put()));
+    D3D11_SAMPLER_DESC sm{}; sm.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR; // exact at 1:1, smooth when DPI-scaled
+    sm.AddressU = sm.AddressV = sm.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP; sm.MaxLOD = D3D11_FLOAT32_MAX;
+    check_hresult(g_dev->CreateSamplerState(&sm, g_samp.put()));
+    D3D11_BLEND_DESC b{};
+    auto& rt = b.RenderTarget[0];
+    rt.BlendEnable = TRUE; rt.BlendOp = rt.BlendOpAlpha = D3D11_BLEND_OP_ADD; rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    rt.SrcBlend = rt.SrcBlendAlpha = D3D11_BLEND_ONE; rt.DestBlend = rt.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    check_hresult(g_dev->CreateBlendState(&b, g_blendColor.put()));
+    rt.SrcBlend = D3D11_BLEND_INV_DEST_COLOR; rt.DestBlend = D3D11_BLEND_INV_SRC_COLOR;
+    rt.SrcBlendAlpha = D3D11_BLEND_ZERO; rt.DestBlendAlpha = D3D11_BLEND_ONE;
+    check_hresult(g_dev->CreateBlendState(&b, g_blendInvert.put()));
+}
+
+struct CurTex {
+    HCURSOR hc{}; int w{}, h{}, hx{}, hy{}; bool mono{}; int inv{};
+    com_ptr<ID3D11ShaderResourceView> color, invert;
+};
+
+static bool ReadBits(HBITMAP bmp, int w, int h, std::vector<uint32_t>& out) {
+    BITMAPINFO bi{}; bi.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB};
+    out.assign((size_t)w * h, 0);
+    HDC dc = GetDC(nullptr);
+    int r = GetDIBits(dc, bmp, 0, h, out.data(), &bi, DIB_RGB_COLORS);
+    ReleaseDC(nullptr, dc);
+    return r == h;
+}
+
+static com_ptr<ID3D11ShaderResourceView> MakeSrv(const std::vector<uint32_t>& px, int w, int h) {
+    D3D11_TEXTURE2D_DESC d{}; d.Width = w; d.Height = h; d.MipLevels = d.ArraySize = 1;
+    d.Format = DXGI_FORMAT_B8G8R8A8_UNORM; d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_IMMUTABLE; d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA sd{px.data(), (UINT)w * 4};
+    com_ptr<ID3D11Texture2D> tex; com_ptr<ID3D11ShaderResourceView> srv;
+    check_hresult(g_dev->CreateTexture2D(&d, &sd, tex.put()));
+    check_hresult(g_dev->CreateShaderResourceView(tex.get(), nullptr, srv.put()));
+    return srv;
+}
+
+// shortcut: animated cursors show one frame, animate via DrawIconEx istepIfAniCur if it bothers the user
+static bool BuildCursor(HCURSOR hc, CurTex& c) {
+    c = CurTex{}; c.hc = hc;
+    ICONINFO ii{};
+    if (!hc || !GetIconInfo(hc, &ii)) return false;
+    bool ok = false;
+    BITMAP bm{};
+    std::vector<uint32_t> px, inv;
+    c.hx = (int)ii.xHotspot; c.hy = (int)ii.yHotspot; c.mono = !ii.hbmColor;
+    if (ii.hbmColor && GetObjectW(ii.hbmColor, sizeof(bm), &bm)) {
+        c.w = bm.bmWidth; c.h = bm.bmHeight;
+        ok = ReadBits(ii.hbmColor, c.w, c.h, px);
+        if (ok) {
+            bool anyAlpha = false;
+            for (auto p : px) if (p >> 24) { anyAlpha = true; break; }
+            std::vector<uint32_t> mask;
+            if (!anyAlpha) { ok = ReadBits(ii.hbmMask, c.w, c.h, mask); inv.assign(px.size(), 0); } // AND bit 0 -> opaque
+            for (size_t i = 0; ok && i < px.size(); i++) {
+                // No alpha, AND=1 and a non-black color means XOR with the screen (the text I-beam does this).
+                if (!anyAlpha && (mask[i] & 0xFF) && (px[i] & 0xFFFFFF)) { inv[i] = 0xFF000000 | px[i]; c.inv++; px[i] = 0; continue; }
+                uint32_t p = px[i], a = anyAlpha ? p >> 24 : ((mask[i] & 0xFF) ? 0 : 255);
+                uint32_t r = ((p >> 16) & 0xFF) * a / 255, g = ((p >> 8) & 0xFF) * a / 255, b = (p & 0xFF) * a / 255;
+                px[i] = a << 24 | r << 16 | g << 8 | b;
+            }
+        }
+    } else if (!ii.hbmColor && GetObjectW(ii.hbmMask, sizeof(bm), &bm)) {
+        c.w = bm.bmWidth; c.h = bm.bmHeight / 2;
+        std::vector<uint32_t> m;
+        ok = ReadBits(ii.hbmMask, c.w, c.h * 2, m);
+        px.assign((size_t)c.w * c.h, 0); inv.assign(px.size(), 0);
+        for (size_t i = 0; ok && i < px.size(); i++) {
+            bool a = m[i] & 0xFF, x = m[i + px.size()] & 0xFF;
+            if (!a) px[i] = x ? 0xFFFFFFFF : 0xFF000000;
+            else if (x) { inv[i] = 0xFFFFFFFF; c.inv++; }
+        }
+    }
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    if (ii.hbmMask) DeleteObject(ii.hbmMask);
+    if (!ok || c.w <= 0 || c.h <= 0) { c.w = c.h = 0; return false; }
+    c.color = MakeSrv(px, c.w, c.h);
+    if (c.inv) c.invert = MakeSrv(inv, c.w, c.h);
+    return true;
+}
+
+static CurTex g_cur;
+
+// Caller holds g_mtx. Draws the pointer into rtv (tw x th).
+static void DrawPointer(ID3D11RenderTargetView* rtv, int tw, int th) {
+    CURSORINFO ci{}; ci.cbSize = sizeof(ci);
+    if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING)) return;
+    POINT p; if (!GetPhysicalCursorPos(&p)) return;
+    size_t q = 0;
+    for (; q < g_src.size(); q++) if (PtInRect(&g_src[q].mon.rc, p)) break;
+    if (q == g_src.size()) return;
+    if (ci.hCursor != g_cur.hc) BuildCursor(ci.hCursor, g_cur);
+    if (!g_cur.color) return;
+    const RECT& rc = g_src[q].mon.rc;
+    // The cursor bitmap is at system DPI (the 4K panel's scale); Windows shows it at each monitor's DPI.
+    UINT dx = 0, dy = 0; float k = 1;
+    if (SUCCEEDED(GetDpiForMonitor(g_src[q].mon.h, MDT_EFFECTIVE_DPI, &dx, &dy)) && dx) k = dx / (float)GetDpiForSystem();
+    float cb[8] = {(float)(g_src[q].cx + (p.x - rc.left)) - floorf(g_cur.hx * k), (float)(g_src[q].cy + (p.y - rc.top)) - floorf(g_cur.hy * k),
+                   floorf(g_cur.w * k + 0.5f), floorf(g_cur.h * k + 0.5f), (float)tw, (float)th, 0, 0};
+    g_ctx->UpdateSubresource(g_cb.get(), 0, nullptr, cb, 0, 0);
+    D3D11_VIEWPORT vp{0, 0, (float)tw, (float)th, 0, 1};
+    ID3D11RenderTargetView* r = rtv; ID3D11Buffer* b = g_cb.get(); ID3D11SamplerState* s = g_samp.get();
+    g_ctx->OMSetRenderTargets(1, &r, nullptr);
+    g_ctx->RSSetViewports(1, &vp);
+    g_ctx->IASetInputLayout(nullptr);
+    g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    g_ctx->VSSetShader(g_vs.get(), nullptr, 0); g_ctx->PSSetShader(g_ps.get(), nullptr, 0);
+    g_ctx->VSSetConstantBuffers(0, 1, &b); g_ctx->PSSetSamplers(0, 1, &s);
+    const float bf[4]{};
+    ID3D11ShaderResourceView* v = g_cur.color.get();
+    g_ctx->PSSetShaderResources(0, 1, &v);
+    g_ctx->OMSetBlendState(g_blendColor.get(), bf, 0xFFFFFFFF);
+    g_ctx->Draw(4, 0);
+    if (g_cur.invert) {
+        v = g_cur.invert.get();
+        g_ctx->PSSetShaderResources(0, 1, &v);
+        g_ctx->OMSetBlendState(g_blendInvert.get(), bf, 0xFFFFFFFF);
+        g_ctx->Draw(4, 0);
+    }
+    ID3D11ShaderResourceView* none = nullptr; g_ctx->PSSetShaderResources(0, 1, &none);
+}
+
+// ---- pure helpers (shared with the self-test) ----
+// New positions for the other physical displays (same order as `others`), then the target last.
+// They keep their place relative to the grid anchor; the target goes right of everything.
+std::vector<POINT> PlaceOthers(POINT anchor, const std::vector<RECT>& others, int gw) {
+    std::vector<POINT> v; long right = gw;
+    for (auto& r : others) { v.push_back({r.left - anchor.x, r.top - anchor.y}); right = std::max<long>(right, r.right - anchor.x); }
+    v.push_back({right, 0});
+    return v;
+}
+
+static bool Valid(int c, int r, int w, int h) {
+    return c >= 1 && c <= 4 && r >= 1 && r <= 4 && c * r >= 2 && w % c == 0 && h % r == 0;
+}
+
+POINT CellPos(int i, int cols, int cw, int ch) { return {(i % cols) * cw, (i / cols) * ch}; }
+
+std::string PatchVddXml(std::string x, int count, int w, int h, int hz) {
+    const std::string nl = x.find("\r\n") != std::string::npos ? "\r\n" : "\n";
+    size_t c = x.find("<count>", x.find("<monitors>")), ce = x.find("</count>", c);
+    if (c != std::string::npos && ce != std::string::npos) x.replace(c + 7, ce - c - 7, std::to_string(count));
+    size_t a = x.find("<resolutions>"), b = x.find("</resolutions>", a);
+    if (a != std::string::npos && b != std::string::npos)
+        x.replace(a, b + 14 - a, "<resolutions>" + nl + "        <resolution>" + nl +
+            "            <width>" + std::to_string(w) + "</width>" + nl +
+            "            <height>" + std::to_string(h) + "</height>" + nl +
+            "            <refresh_rate>" + std::to_string(hz) + "</refresh_rate>" + nl +
+            "        </resolution>" + nl + "    </resolutions>");
+    return x;
+}
+
+static std::wstring IniPath() {
+    wchar_t p[MAX_PATH]{}; GetModuleFileNameW(nullptr, p, MAX_PATH);
+    std::wstring s = p; return s.substr(0, s.find_last_of(L'\\') + 1) + L"QuadSplit.ini";
+}
+static void LoadLayout() {
+    int c = GetPrivateProfileIntW(L"layout", L"cols", 2, IniPath().c_str()), r = GetPrivateProfileIntW(L"layout", L"rows", 2, IniPath().c_str());
+    if (!Valid(c, r, 0, 0)) c = r = 2;
+    g_cols = c; g_rows = r;
+    wchar_t b[512]{}; GetPrivateProfileStringW(L"layout", L"target", L"", b, 512, IniPath().c_str()); g_targetPath = b;
+}
+static void SaveLayout(int c, int r) {
+    WritePrivateProfileStringW(L"layout", L"cols", std::to_wstring(c).c_str(), IniPath().c_str());
+    WritePrivateProfileStringW(L"layout", L"rows", std::to_wstring(r).c_str(), IniPath().c_str());
+}
+static void Err(const std::wstring& m) { MessageBoxW(nullptr, m.c_str(), L"QuadSplit", MB_OK | MB_ICONERROR | MB_TOPMOST); }
+
+static int SelfTest() {
+    int fails = 0;
+    auto chk = [&](const wchar_t* n, bool ok) { wprintf(L"%s: %s\n", ok ? L"PASS" : L"FAIL", n); fails += !ok; };
+    auto count = [](const std::string& s, const char* sub) { int n = 0; for (size_t p = 0; (p = s.find(sub, p)) != std::string::npos; p++) n++; return n; };
+    check_hresult(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        nullptr, 0, D3D11_SDK_VERSION, g_dev.put(), nullptr, g_ctx.put()));
+    InitGfx();
+    chk(L"shaders compile", true);
+    struct { const wchar_t* n; LPCWSTR id; } cs[] = {{L"IDC_ARROW cursor", IDC_ARROW_W}, {L"IDC_IBEAM cursor", IDC_IBEAM_W}};
+    for (auto& c : cs) { CurTex t; chk(c.n, BuildCursor(LoadCursorW(nullptr, c.id), t)); }
+
+    const std::string sample = "<monitors><count>4</count></monitors><resolutions>"
+        "<resolution><width>1</width><height>2</height><refresh_rate>3</refresh_rate></resolution>"
+        "<resolution><width>4</width><height>5</height><refresh_rate>6</refresh_rate></resolution>"
+        "<resolution><width>7</width><height>8</height><refresh_rate>9</refresh_rate></resolution></resolutions>";
+    std::string p1 = PatchVddXml(sample, 6, 1280, 1080, 120);
+    chk(L"PatchVddXml count 6, one 1280x1080@120", p1.find("<count>6</count>") != std::string::npos && count(p1, "<resolution>") == 1 &&
+        p1.find("<width>1280</width>") != std::string::npos && p1.find("<height>1080</height>") != std::string::npos &&
+        p1.find("<refresh_rate>120</refresh_rate>") != std::string::npos);
+    chk(L"PatchVddXml idempotent", PatchVddXml(p1, 6, 1280, 1080, 120) == p1);
+    POINT cp = CellPos(4, 3, 1280, 1080);
+    chk(L"CellPos(4, 3 cols, 1280x1080) = (1280,1080)", cp.x == 1280 && cp.y == 1080);
+    std::ifstream f(kXml, std::ios::binary);
+    std::string real((std::istreambuf_iterator<char>(f)), {});
+    auto po = PlaceOthers({0, 0}, {{-1920, 0, 0, 1080}}, 3840);
+    chk(L"PlaceOthers: other stays (-1920,0), target (3840,0)", po.size() == 2 && po[0].x == -1920 && po[0].y == 0 && po[1].x == 3840 && po[1].y == 0);
+    chk(L"real vdd_settings.xml unchanged by patch to current values", !real.empty() && PatchVddXml(real, 4, 1920, 1080, 120) == real);
+    return fails ? 1 : 0;
+}
+
+// ---- driver and display configuration ----
+static DEVINST FindVdd() {
+    HDEVINFO h = SetupDiGetClassDevsW(&GUID_DEVCLASS_DISPLAY, nullptr, nullptr, DIGCF_PRESENT);
+    DEVINST r = 0;
+    SP_DEVINFO_DATA d{sizeof(d)};
+    for (DWORD i = 0; !r && SetupDiEnumDeviceInfo(h, i, &d); i++) {
+        wchar_t buf[1024]{};
+        if (!SetupDiGetDeviceRegistryPropertyW(h, &d, SPDRP_HARDWAREID, nullptr, (PBYTE)buf, sizeof(buf) - 2 * sizeof(wchar_t), nullptr)) continue;
+        for (wchar_t* s = buf; *s; s += wcslen(s) + 1) if (!_wcsicmp(s, L"root\\mttvdd")) r = d.DevInst;
+    }
+    SetupDiDestroyDeviceInfoList(h);
+    return r;
+}
+
+static void DisableDriver() { if (DEVINST d = FindVdd()) CM_Disable_DevNode(d, 0); }
+
+static std::vector<std::wstring> ListVirt() {
+    std::vector<std::wstring> v;
+    DISPLAY_DEVICEW d{sizeof(d)};
+    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &d, 0); i++) if (!wcscmp(d.DeviceString, kVddName)) v.push_back(d.DeviceName);
+    auto num = [](const std::wstring& s) { return _wtoi(s.c_str() + s.find(L"DISPLAY") + 7); };
+    std::sort(v.begin(), v.end(), [&](auto& a, auto& b) { return num(a) < num(b); });
+    return v;
+}
+
+// Active physical (non-virtual) displays, via the display config API.
+static std::vector<Phys> ListPhys() {
+    std::vector<Phys> v; auto virt = ListVirt();
+    UINT32 np = 0, nm = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != ERROR_SUCCESS) return v;
+    std::vector<DISPLAYCONFIG_PATH_INFO> p(np); std::vector<DISPLAYCONFIG_MODE_INFO> m(nm);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, p.data(), &nm, m.data(), nullptr) != ERROR_SUCCESS) return v;
+    for (UINT32 i = 0; i < np; i++) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME s{}; s.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, (UINT32)sizeof(s), p[i].sourceInfo.adapterId, p[i].sourceInfo.id};
+        DISPLAYCONFIG_TARGET_DEVICE_NAME t{}; t.header = {DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, (UINT32)sizeof(t), p[i].targetInfo.adapterId, p[i].targetInfo.id};
+        if (DisplayConfigGetDeviceInfo(&s.header) || DisplayConfigGetDeviceInfo(&t.header)) continue;
+        if (std::find(virt.begin(), virt.end(), s.viewGdiDeviceName) != virt.end()) continue;
+        DEVMODEW dm{}; dm.dmSize = sizeof(dm);
+        if (!EnumDisplaySettingsW(s.viewGdiDeviceName, ENUM_CURRENT_SETTINGS, &dm)) continue;
+        v.push_back({s.viewGdiDeviceName, (int)dm.dmPelsWidth, (int)dm.dmPelsHeight, (int)dm.dmDisplayFrequency,
+                     t.monitorDevicePath, t.monitorFriendlyDeviceName, {dm.dmPosition.x, dm.dmPosition.y}});
+    }
+    return v;
+}
+
+// Returns false after showing an error.
+static bool Configure() {
+    LoadLayout();
+    // 1. physical target: the saved monitor if connected, else the largest
+    auto phys = ListPhys();
+    if (phys.empty()) { Err(L"No physical display found."); return false; }
+    auto it = std::find_if(phys.begin(), phys.end(), [](const Phys& q) { return !g_targetPath.empty() && q.path == g_targetPath; });
+    if (it == phys.end()) it = std::max_element(phys.begin(), phys.end(), [](const Phys& x, const Phys& y) { return x.w * x.h < y.w * y.h; });
+    Phys best = *it;
+    std::vector<Phys> others;
+    for (auto& q : phys) if (&q != &*it) others.push_back(q);
+    if (!Valid(g_cols, g_rows, best.w, best.h)) {
+        Err(L"Layout " + std::to_wstring(g_cols) + L"x" + std::to_wstring(g_rows) + L" does not divide " + std::to_wstring(best.w) + L"x" +
+            std::to_wstring(best.h) + L". Run QuadSplit.exe --grid 2x2."); return false;
+    }
+    g_phys = best;
+    // grid anchor: where the virtual displays are now, else where the target is
+    POINT anchor = best.pos; bool have = false;
+    DISPLAY_DEVICEW vd{sizeof(vd)};
+    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &vd, 0); i++) {
+        DEVMODEW dm{}; dm.dmSize = sizeof(dm);
+        if (wcscmp(vd.DeviceString, kVddName) || !(vd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) ||
+            !EnumDisplaySettingsW(vd.DeviceName, ENUM_CURRENT_SETTINGS, &dm)) continue;
+        if (!have) { anchor = {dm.dmPosition.x, dm.dmPosition.y}; have = true; }
+        else { anchor.x = std::min<long>(anchor.x, dm.dmPosition.x); anchor.y = std::min<long>(anchor.y, dm.dmPosition.y); }
+    }
+    const int n = g_cols * g_rows, cw = best.w / g_cols, ch = best.h / g_rows;
+
+    // 2. driver settings
+    std::string xml;
+    { std::ifstream f(kXml, std::ios::binary); xml.assign(std::istreambuf_iterator<char>(f), {}); }
+    if (xml.empty()) { Err(std::wstring(L"Cannot read ") + kXml + L". See README.md."); return false; }
+    std::string patched = PatchVddXml(xml, n, cw, ch, best.hz);
+    bool changed = patched != xml;
+    if (changed) {
+        std::ofstream f(kXml, std::ios::binary | std::ios::trunc);
+        f.write(patched.data(), patched.size()); f.flush();
+        if (!f) { Err(std::wstring(L"Cannot write ") + kXml); return false; }
+    }
+
+    // 3. driver restart or enable
+    DEVINST dn = FindVdd();
+    if (!dn) { Err(L"Virtual Display Driver (root\\mttvdd) not found. See README.md."); return false; }
+    if (changed) CM_Disable_DevNode(dn, 0);
+    CM_Enable_DevNode(dn, 0);
+
+    // 4. wait for exactly n virtual displays
+    for (int t = 0; t < 60 && (g_virt = ListVirt()).size() != (size_t)n; t++) Sleep(250);
+    if (g_virt.size() != (size_t)n) { Err(L"Timed out waiting for " + std::to_wstring(n) + L" virtual displays."); return false; }
+
+    // 5. arrange
+    auto apply = [](const std::wstring& name, DEVMODEW& dm, DWORD fl) {
+        LONG r = ChangeDisplaySettingsExW(name.c_str(), &dm, nullptr, fl, nullptr);
+        if (r != DISP_CHANGE_SUCCESSFUL) Err(name + L": display change failed, code " + std::to_wstring(r));
+        return r == DISP_CHANGE_SUCCESSFUL;
+    };
+    for (int i = 0; i < n; i++) {
+        DEVMODEW dm{}; dm.dmSize = sizeof(dm);
+        dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+        POINT cp = CellPos(i, g_cols, cw, ch); dm.dmPosition.x = cp.x; dm.dmPosition.y = cp.y; dm.dmPelsWidth = cw; dm.dmPelsHeight = ch; dm.dmDisplayFrequency = best.hz;
+        if (!apply(g_virt[i], dm, CDS_UPDATEREGISTRY | CDS_NORESET | (i == 0 ? CDS_SET_PRIMARY : 0))) return false;
+    }
+    std::vector<RECT> orc;
+    for (auto& o : others) orc.push_back({o.pos.x, o.pos.y, o.pos.x + o.w, o.pos.y + o.h});
+    auto np = PlaceOthers(anchor, orc, g_cols * cw);
+    others.push_back(best); // target last, matching np
+    for (size_t k = 0; k < others.size(); k++) {
+        DEVMODEW pm{}; pm.dmSize = sizeof(pm); pm.dmFields = DM_POSITION; pm.dmPosition.x = np[k].x; pm.dmPosition.y = np[k].y;
+        if (!apply(others[k].name, pm, CDS_UPDATEREGISTRY | CDS_NORESET)) return false;
+    }
+    LONG r = ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
+    if (r != DISP_CHANGE_SUCCESSFUL) { Err(L"Applying display layout failed, code " + std::to_wstring(r)); return false; }
+
+    // 6. settle, re-enumerate
+    Sleep(1000);
+    g_mons.clear();
+    EnumDisplayMonitors(nullptr, nullptr, EnumMon, 0);
+    return true;
+}
+
+
+struct EnumCtx { RECT dest; };
+
+static BOOL CALLBACK EnumWin(HWND w, LPARAM lp) {
+    if (w == g_hwnd || !IsWindowVisible(w)) return TRUE;
+    DWORD cloaked = 0;
+    DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+    if (cloaked || (GetWindowLongW(w, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) return TRUE;
+    // Desktop and taskbar windows span or belong to every monitor; never move them.
+    wchar_t cls[64]{}; GetClassNameW(w, cls, 64);
+    if (!wcscmp(cls, L"Progman") || !wcscmp(cls, L"WorkerW") || !wcsncmp(cls, L"Shell_", 6)) return TRUE;
+    if (MonitorFromWindow(w, MONITOR_DEFAULTTONULL) != g_target.h) return TRUE;
+    auto& e = *(EnumCtx*)lp;
+    if (IsZoomed(w)) ShowWindow(w, SW_RESTORE);
+    SetWindowPos(w, nullptr, e.dest.left, e.dest.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    return TRUE;
+}
+
+
+static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_TIMER) {
+        ClipCursor(&g_clip);
+        SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        EnumCtx e{{g_src[0].mon.work.left, g_src[0].mon.work.top, 0, 0}};
+        EnumWindows(EnumWin, (LPARAM)&e);
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static Stop RunCompositor() {
+    const Mon* t = nullptr;
+    std::vector<Mon> srcs;
+    for (auto& m : g_mons) {
+        if (m.name == g_phys.name) t = &m;
+        else if (std::find(g_virt.begin(), g_virt.end(), m.name) != g_virt.end()) srcs.push_back(m);
+    }
+    if (!t || (int)srcs.size() != g_cols * g_rows) {
+        Err(L"Expected the physical display and " + std::to_wstring(g_cols * g_rows) + L" virtual monitors, found " + std::to_wstring(srcs.size()) + L" virtual."); return TurnOff;
+    }
+    g_target = *t;
+    std::sort(srcs.begin(), srcs.end(), [](const Mon& a, const Mon& b) {
+        return a.rc.top != b.rc.top ? a.rc.top < b.rc.top : a.rc.left < b.rc.left; });
+    const int tw = t->rc.right - t->rc.left, th = t->rc.bottom - t->rc.top, cw = tw / g_cols, ch = th / g_rows;
+    long minL = LONG_MAX, minT = LONG_MAX;
+    for (auto& s : srcs) { minL = std::min(minL, s.rc.left); minT = std::min(minT, s.rc.top); }
+    g_clip = {}; // everything except the target, so other physical monitors stay reachable
+    for (auto& m : g_mons) if (m.h != t->h) UnionRect(&g_clip, &g_clip, &m.rc);
+
+    g_src.resize(srcs.size()); // no reallocation until teardown: handlers hold Src references
+    for (size_t i = 0; i < srcs.size(); i++) {
+        int col = (srcs[i].rc.left - minL) / cw, row = (srcs[i].rc.top - minT) / ch;
+        if (col >= g_cols || row >= g_rows) { g_src.clear(); Err(L"Virtual monitor " + srcs[i].name + L" is outside the grid."); return TurnOff; }
+        g_src[i].mon = srcs[i]; g_src[i].cx = col * cw; g_src[i].cy = row * ch;
+    }
+
+    WNDCLASSW wc{}; wc.lpfnWndProc = WndProc; wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"QuadSplit"; wc.hCursor = LoadCursorW(nullptr, IDC_ARROW_W);
+    RegisterClassW(&wc); // fails harmlessly on re-run
+    g_hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, wc.lpszClassName,
+        L"QuadSplit", WS_POPUP, t->rc.left, t->rc.top, tw, th, nullptr, nullptr, wc.hInstance, nullptr);
+
+    // Render on the GPU that drives the target monitor (this PC also has an iGPU), else default.
+    com_ptr<IDXGIFactory1> f1; check_hresult(CreateDXGIFactory1(guid_of<IDXGIFactory1>(), f1.put_void()));
+    com_ptr<IDXGIAdapter1> tAd;
+    for (UINT a = 0; !tAd; a++) {
+        com_ptr<IDXGIAdapter1> ad; if (f1->EnumAdapters1(a, ad.put()) == DXGI_ERROR_NOT_FOUND) break;
+        for (UINT o = 0;; o++) {
+            com_ptr<IDXGIOutput> out; if (ad->EnumOutputs(o, out.put()) == DXGI_ERROR_NOT_FOUND) break;
+            DXGI_OUTPUT_DESC od; out->GetDesc(&od);
+            if (od.Monitor == t->h) { tAd = ad; break; }
+        }
+    }
+    check_hresult(D3D11CreateDevice(tAd.get(), tAd ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        nullptr, 0, D3D11_SDK_VERSION, g_dev.put(), nullptr, g_ctx.put()));
+    auto dxgiDev = g_dev.as<IDXGIDevice>();
+    // Default lets DXGI queue 3 frames (~25 ms at 120 Hz); 1 keeps us at most one frame behind.
+    g_dev.as<IDXGIDevice1>()->SetMaximumFrameLatency(1);
+    InitGfx();
+    com_ptr<IDXGIAdapter> adapter; check_hresult(dxgiDev->GetAdapter(adapter.put()));
+    com_ptr<IDXGIFactory2> factory; check_hresult(adapter->GetParent(guid_of<IDXGIFactory2>(), factory.put_void()));
+    DXGI_SWAP_CHAIN_DESC1 sd{};
+    sd.Width = tw; sd.Height = th; sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; sd.SampleDesc.Count = 1;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.BufferCount = 2; sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    sd.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    com_ptr<IDXGISwapChain1> sc1;
+    check_hresult(factory->CreateSwapChainForHwnd(g_dev.get(), g_hwnd, &sd, nullptr, nullptr, sc1.put()));
+    auto sc = sc1.as<IDXGISwapChain2>();
+    check_hresult(sc->SetMaximumFrameLatency(1));
+    HANDLE frameWait = sc->GetFrameLatencyWaitableObject();
+    com_ptr<ID3D11Texture2D> bb; check_hresult(sc->GetBuffer(0, guid_of<ID3D11Texture2D>(), bb.put_void()));
+    com_ptr<ID3D11RenderTargetView> rtv; check_hresult(g_dev->CreateRenderTargetView(bb.get(), nullptr, rtv.put()));
+
+    com_ptr<::IInspectable> insp;
+    check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dxgiDev.get(), insp.put()));
+    g_winrtDev = insp.as<IDirect3DDevice>();
+
+    auto interop = get_activation_factory<GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
+    for (auto& s : g_src) {
+        check_hresult(interop->CreateForMonitor(s.mon.h, guid_of<GraphicsCaptureItem>(), put_abi(s.item)));
+        s.pool = Direct3D11CaptureFramePool::CreateFreeThreaded(g_winrtDev, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, s.item.Size());
+        s.token = s.pool.FrameArrived([&s](Direct3D11CaptureFramePool const& p, winrt::Windows::Foundation::IInspectable const&) {
+            g_inflight++;
+            struct G { ~G() { g_inflight--; } } g;
+            try { OnFrame(s, p); } catch (...) {}
+        });
+        s.session = s.pool.CreateCaptureSession(s.item);
+        s.session.IsCursorCaptureEnabled(false);
+        try { s.session.IsBorderRequired(false); } catch (...) {} // needs Win11 / borderless-capture access
+        // Ask for every frame instead of the default throttled rate (Win11 24H2+).
+        try { s.session.MinUpdateInterval(std::chrono::milliseconds(1)); } catch (...) {}
+        s.session.StartCapture();
+    }
+
+    ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
+    SetTimer(g_hwnd, 1, 500, nullptr);
+
+    while (!g_req) {
+        if (MsgWaitForMultipleObjects(1, &frameWait, FALSE, 1000, QS_ALLINPUT) == WAIT_OBJECT_0) {
+            std::lock_guard lk(g_mtx);
+            const float black[4]{};
+            g_ctx->ClearRenderTargetView(rtv.get(), black);
+            for (auto& s : g_src) {
+                if (!s.tex) continue;
+                D3D11_BOX box{0, 0, 0, (UINT)std::min<int>(s.sz.Width, cw), (UINT)std::min<int>(s.sz.Height, ch), 1};
+                g_ctx->CopySubresourceRegion(bb.get(), 0, (UINT)s.cx, (UINT)s.cy, 0, s.tex.get(), 0, &box);
+            }
+            DrawPointer(rtv.get(), tw, th);
+            sc->Present(1, 0);
+        }
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    }
+
+    // teardown, complete enough to run Configure + compositor again in this process
+    ClipCursor(nullptr);
+    for (auto& s : g_src) {
+        s.pool.FrameArrived(s.token);
+        s.session.Close();
+        s.pool.Close();
+    }
+    while (g_inflight) Sleep(1);
+    g_src.clear();
+    rtv = nullptr; bb = nullptr; sc = nullptr; sc1 = nullptr;
+    g_ctx->ClearState(); g_ctx->Flush();
+    CloseHandle(frameWait);
+    DestroyWindow(g_hwnd); g_hwnd = nullptr;
+    g_cur = CurTex{};
+    g_vs = nullptr; g_ps = nullptr; g_cb = nullptr; g_samp = nullptr; g_blendColor = nullptr; g_blendInvert = nullptr;
+    g_winrtDev = nullptr; g_ctx = nullptr; g_dev = nullptr;
+    return (Stop)g_req.exchange(0);
+}
+
+// ---- tray (own thread, so its menu stays responsive while the compositor renders) ----
+static std::atomic<HWND> g_tray;
+static UINT g_wmTaskbar;
+
+static void TrayIcon(HWND h, DWORD op) {
+    NOTIFYICONDATAW n{sizeof(n)};
+    n.hWnd = h; n.uID = 1; n.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE; n.uCallbackMessage = WM_APP;
+    n.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512) /* IDI_APPLICATION */);
+    swprintf_s(n.szTip, L"QuadSplit %dx%d", g_cols, g_rows);
+    Shell_NotifyIconW(op, &n);
+}
+
+static std::vector<Phys> g_menuPhys; // tray thread only
+
+static void ShowMenu(HWND h) {
+    static const int L[][2] = {{2, 1}, {1, 2}, {3, 1}, {2, 2}, {3, 2}, {4, 2}};
+    HMENU m = CreatePopupMenu();
+    for (int i = 0; i < 6; i++) {
+        wchar_t t[16]; swprintf_s(t, L"%dx%d", L[i][0], L[i][1]);
+        AppendMenuW(m, MF_STRING | (L[i][0] == g_cols && L[i][1] == g_rows ? MF_CHECKED : 0) |
+            (Valid(L[i][0], L[i][1], g_phys.w, g_phys.h) ? 0 : MF_GRAYED), 100 + i, t);
+    }
+    g_menuPhys = ListPhys();
+    HMENU sub = CreatePopupMenu();
+    for (size_t i = 0; i < g_menuPhys.size(); i++) {
+        auto& q = g_menuPhys[i];
+        std::wstring t = (q.fname.empty() ? q.name : q.fname) + L" (" + std::to_wstring(q.w) + L"x" + std::to_wstring(q.h) + L")";
+        AppendMenuW(sub, MF_STRING | (q.path == g_phys.path ? MF_CHECKED : 0), 200 + i, t.c_str());
+    }
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)sub, L"Display on");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, 1, L"Turn off (gaming mode)");
+    POINT p; GetCursorPos(&p);
+    SetForegroundWindow(h);
+    TrackPopupMenu(m, TPM_RIGHTBUTTON, p.x, p.y, 0, h, nullptr);
+    PostMessageW(h, WM_NULL, 0, 0);
+    DestroyMenu(m);
+}
+
+static LRESULT CALLBACK TrayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == g_wmTaskbar) { TrayIcon(h, NIM_ADD); return 0; }
+    switch (m) {
+    case WM_APP: if (LOWORD(l) == WM_LBUTTONUP || LOWORD(l) == WM_RBUTTONUP) ShowMenu(h); return 0;
+    case WM_APP + 1: case WM_HOTKEY: g_req = TurnOff; return 0;
+    case WM_COMMAND: {
+        int id = LOWORD(w);
+        if (id == 1) g_req = TurnOff;
+        else if (id >= 100) {
+            static const int L[][2] = {{2, 1}, {1, 2}, {3, 1}, {2, 2}, {3, 2}, {4, 2}};
+            if (id < 106) {
+                g_cols = L[id - 100][0]; g_rows = L[id - 100][1];
+                SaveLayout(g_cols, g_rows); TrayIcon(h, NIM_MODIFY);
+            } else if (id >= 200 && id - 200 < (int)g_menuPhys.size())
+                WritePrivateProfileStringW(L"layout", L"target", g_menuPhys[id - 200].path.c_str(), IniPath().c_str());
+            else return 0;
+            int none = 0; g_req.compare_exchange_strong(none, Relayout);
+        }
+        return 0;
+    }
+    case WM_CLOSE: DestroyWindow(h); return 0;
+    case WM_DESTROY: TrayIcon(h, NIM_DELETE); PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static DWORD WINAPI TrayThread(LPVOID) {
+    g_wmTaskbar = RegisterWindowMessageW(L"TaskbarCreated");
+    WNDCLASSW wc{}; wc.lpfnWndProc = TrayProc; wc.hInstance = GetModuleHandleW(nullptr); wc.lpszClassName = kTrayCls;
+    RegisterClassW(&wc);
+    HWND h = CreateWindowExW(WS_EX_TOOLWINDOW, kTrayCls, L"QuadSplit", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, wc.hInstance, nullptr);
+    ChangeWindowMessageFilterEx(h, g_wmTaskbar, MSGFLT_ALLOW, nullptr); // we are elevated, Explorer is not
+    RegisterHotKey(h, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'Q');
+    TrayIcon(h, NIM_ADD);
+    g_tray = h;
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) DispatchMessageW(&msg);
+    return 0;
+}
+
+static void AttachConsoleOut() {
+    if (!AttachConsole(ATTACH_PARENT_PROCESS)) return;
+    FILE* f;
+    if (GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) == FILE_TYPE_UNKNOWN) freopen_s(&f, "CONOUT$", "w", stdout);
+    if (GetFileType(GetStdHandle(STD_ERROR_HANDLE)) == FILE_TYPE_UNKNOWN) freopen_s(&f, "CONOUT$", "w", stderr);
+}
+
+int wmain(int argc, wchar_t** argv) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    init_apartment(apartment_type::multi_threaded);
+    const std::wstring cmd = argc > 1 ? argv[1] : L"on";
+
+    if (cmd == L"--selftest") { AttachConsoleOut(); return SelfTest(); }
+    if (cmd == L"--list") { AttachConsoleOut(); EnumDisplayMonitors(nullptr, nullptr, EnumMon, 0); PrintMons(); return 0; }
+    if (cmd == L"off") {
+        if (HWND t = FindWindowW(kTrayCls, nullptr)) PostMessageW(t, WM_APP + 1, 0, 0);
+        else DisableDriver();
+        return 0;
+    }
+    if (cmd == L"--grid") {
+        int c = 0, r = 0;
+        if (argc < 3 || swscanf_s(argv[2], L"%dx%d", &c, &r) != 2 || !Valid(c, r, 0, 0)) { Err(L"Usage: QuadSplit.exe --grid CxR (1 to 4 each, at least 2 cells)"); return 1; }
+        SaveLayout(c, r);
+    } else if (cmd != L"on") { Err(L"Usage: QuadSplit.exe [on | off | --grid CxR | --list | --selftest]"); return 1; }
+
+    CreateMutexW(nullptr, FALSE, L"QuadSplit.SingleInstance");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+
+    LoadLayout(); // for the first tray tooltip
+    HANDLE tray = CreateThread(nullptr, 0, TrayThread, nullptr, 0, nullptr);
+    for (;;) {
+        Stop s = TurnOff; // any error also turns off, which restores the single-monitor desktop
+        try { if (Configure()) s = RunCompositor(); }
+        catch (winrt::hresult_error const& e) { Err(e.message().c_str()); }
+        if (s == TurnOff) break;
+    }
+    ClipCursor(nullptr);
+    DisableDriver();
+    PostMessageW(g_tray, WM_CLOSE, 0, 0);
+    WaitForSingleObject(tray, 3000);
+    return 0;
+}
